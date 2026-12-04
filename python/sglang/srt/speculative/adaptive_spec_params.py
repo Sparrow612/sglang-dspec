@@ -55,10 +55,10 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DECOUPLED_VERIFY"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/DECOUPLED_VERIFY are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -89,6 +89,14 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             "enable_two_batch_overlap=True is not supported "
             "(adaptive state swap would discard the TboAttnBackend wrapper)"
         )
+    if cfg.speculative_algorithm == "DECOUPLED_VERIFY":
+        from sglang.srt.environ import envs
+
+        if not envs.SGLANG_DECOUPLED_VERIFY_THROUGHPUT_PROFILE_PATH.get():
+            return (
+                "SGLANG_DECOUPLED_VERIFY_THROUGHPUT_PROFILE_PATH is unset "
+                "(adaptive decoupled verification requires an offline profile)"
+            )
     return None
 
 
@@ -129,6 +137,19 @@ def _load_adaptive_config(
             f"Got keys: {list(cfg.keys())}"
         )
     return cfg, bs_entries
+
+
+def resolve_graph_candidate_steps(spec) -> list[int]:
+    """Widths to account for when reserving shared CUDA graph logits."""
+    if spec.speculative_algorithm == "DECOUPLED_VERIFY":
+        from sglang.srt.speculative.decoupled_verify_throughput_controller import (
+            resolve_decoupled_verify_candidate_steps,
+        )
+
+        return resolve_decoupled_verify_candidate_steps(
+            spec.speculative_adaptive_config, max_steps=spec.speculative_num_steps
+        )
+    return resolve_candidate_steps_from_config(spec.speculative_adaptive_config)
 
 
 def resolve_candidate_steps_from_config(

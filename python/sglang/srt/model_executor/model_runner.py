@@ -270,7 +270,7 @@ from sglang.srt.sampling.watermarking.interface import WatermarkEngine
 from sglang.srt.sampling.watermarking.runtime import make_watermark_engine
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.adaptive_spec_params import (
-    resolve_candidate_steps_from_config,
+    resolve_graph_candidate_steps,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
@@ -1063,10 +1063,7 @@ class ModelRunner:
         draft_token_counts = [max_speculative_num_draft_tokens()]
         if spec.speculative_adaptive:
             draft_token_counts.extend(
-                steps + 1
-                for steps in resolve_candidate_steps_from_config(
-                    spec.speculative_adaptive_config
-                )
+                steps + 1 for steps in resolve_graph_candidate_steps(spec)
             )
 
         max_rows = 0

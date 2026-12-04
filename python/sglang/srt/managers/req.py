@@ -658,6 +658,8 @@ class Req(ReqDllmMixin):
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
+        self.spec_num_proposed_drafts = 0
+        self.spec_proposed_drafts_histogram: List[int] = []
 
         self.spec_num_block_accept_tokens = 0
 
@@ -891,6 +893,15 @@ class Req(ReqDllmMixin):
                 [0] * (num_correct_drafts - len(self.spec_correct_drafts_histogram) + 1)
             )
         self.spec_correct_drafts_histogram[num_correct_drafts] += 1
+
+    def update_spec_proposed_drafts_histogram(self, num_proposed_drafts: int):
+        """Update the histogram of actual drafts presented per verify row."""
+        if len(self.spec_proposed_drafts_histogram) <= num_proposed_drafts:
+            self.spec_proposed_drafts_histogram.extend(
+                [0]
+                * (num_proposed_drafts - len(self.spec_proposed_drafts_histogram) + 1)
+            )
+        self.spec_proposed_drafts_histogram[num_proposed_drafts] += 1
 
     def update_spec_cap_lens_histogram(self, cap_len: int):
         cap_len = int(cap_len)

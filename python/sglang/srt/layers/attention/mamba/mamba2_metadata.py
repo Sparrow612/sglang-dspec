@@ -44,6 +44,8 @@ class ForwardMetadata:
     query_start_loc: torch.Tensor
     # int64 copy of query_start_loc for extend kernels that need it; None otherwise.
     query_start_loc_i64: Optional[torch.Tensor] = None
+    mamba_cache_src_indices: Optional[torch.Tensor] = None
+    mamba_cache_dst_indices: Optional[torch.Tensor] = None
     mamba_cache_indices: torch.Tensor
     conv_block_table: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
@@ -225,6 +227,8 @@ class Mamba2Metadata(ForwardMetadata):
         return Mamba2Metadata(
             query_start_loc=forward_metadata.query_start_loc,
             mamba_cache_indices=forward_metadata.mamba_cache_indices,
+            mamba_cache_src_indices=forward_metadata.mamba_cache_src_indices,
+            mamba_cache_dst_indices=forward_metadata.mamba_cache_dst_indices,
             mamba_track_indices=forward_metadata.mamba_track_indices,
             retrieve_next_token=forward_metadata.retrieve_next_token,
             retrieve_next_sibling=forward_metadata.retrieve_next_sibling,
@@ -325,6 +329,8 @@ class Mamba2Metadata(ForwardMetadata):
         return Mamba2Metadata(
             query_start_loc=query_start_loc,
             mamba_cache_indices=forward_metadata.mamba_cache_indices,
+            mamba_cache_src_indices=forward_metadata.mamba_cache_src_indices,
+            mamba_cache_dst_indices=forward_metadata.mamba_cache_dst_indices,
             mamba_track_indices=forward_metadata.mamba_track_indices,
             retrieve_next_token=forward_metadata.retrieve_next_token,
             retrieve_next_sibling=forward_metadata.retrieve_next_sibling,

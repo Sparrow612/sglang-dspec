@@ -519,6 +519,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Whether `out_cache_loc` holds physical ids: set by `IterationIds.bind`.
     out_cache_loc_is_physical: bool = False
     # The indices to track mamba state with
+    mamba_cache_src_indices: Optional[torch.Tensor] = None
+    mamba_cache_dst_indices: Optional[torch.Tensor] = None
     mamba_track_indices: Optional[torch.Tensor] = None  # shape: [b], int64
     # The mask to track mamba state if needed
     mamba_track_mask: Optional[torch.Tensor] = None  # shape: [b], bool
@@ -1020,7 +1022,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # ScheduleBatch.sampling_info is already swapped to the forward-only
         # copy by Scheduler.run_batch under overlap mode (see save/restore
         # block there). Use it directly.
-        seq_lens_cpu = batch.seq_lens_cpu
+        gpu_only_seq_lens = batch.defer_decode_kv_binding
+        seq_lens_cpu = None if gpu_only_seq_lens else batch.seq_lens_cpu
 
         beam = None
         if batch.beam_tail is not None:
@@ -1058,7 +1061,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             req_pool_indices=batch.req_pool_indices,
             seq_lens=batch.seq_lens,
             out_cache_loc=batch.out_cache_loc,
-            seq_lens_sum=batch.seq_lens_sum,
+            seq_lens_sum=None if gpu_only_seq_lens else batch.seq_lens_sum,
+            mamba_cache_src_indices=batch.mamba_cache_src_indices,
+            mamba_cache_dst_indices=batch.mamba_cache_dst_indices,
             # MLU mixed request boundary derived from scheduler identity
             mixed_prefill_reqs=(
                 len(batch.reqs) - len(batch.decoding_reqs or ())
@@ -1309,6 +1314,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # Draft-extend tokens are uniform text continuation; reuse the
                 # spec mrope path with the input-consistent `ret.positions` rather
                 # than the per-request rebuild (which mis-sizes mm requests).
+                ret.compute_spec_mrope_positions(
+                    model_runner, batch, seq_positions=ret.positions
+                )
+            elif gpu_only_seq_lens:
+                # The decoupled drafter reconciles seq_lens on GPU immediately
+                # before this ForwardBatch is built. Derive MRoPE from those
+                # device positions without restoring a host sequence-length
+                # shadow on the decode critical path.
                 ret.compute_spec_mrope_positions(
                     model_runner, batch, seq_positions=ret.positions
                 )
@@ -1584,7 +1597,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # Split text-only and mixed batches here because SpecV2 text-only batches can avoid an extra D2H.
         if all(mm_input is None for mm_input in mm_inputs):
             self.mrope_positions = (
-                seq_positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
+                seq_positions.to(torch.int64).unsqueeze(0).expand(3, -1)
             )
             return
         mrope_deltas = [
@@ -2160,6 +2173,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if self.mamba_track_seqlens is not None:
             self.mamba_track_seqlens = self._pad_tensor_to_size(
                 self.mamba_track_seqlens, bs
+            )
+        if self.mamba_cache_src_indices is not None:
+            self.mamba_cache_src_indices = self._pad_tensor_to_size(
+                self.mamba_cache_src_indices, bs, value=-1
+            )
+        if self.mamba_cache_dst_indices is not None:
+            self.mamba_cache_dst_indices = self._pad_tensor_to_size(
+                self.mamba_cache_dst_indices, bs, value=-1
             )
 
         if self.mrope_positions is not None:

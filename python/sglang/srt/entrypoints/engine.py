@@ -1938,6 +1938,13 @@ def _set_envs_and_config(server_args: ServerArgs):
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
     os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    # The strict selector waits on a scheduler commit. A lazy CUDA module load
+    # can synchronize the context and block the thread that must send it.
+    if (
+        cfg.speculative_algorithm == "DECOUPLED_VERIFY"
+        and not envs.SGLANG_DECOUPLED_SPEC_ALLOW_PARTIAL.get()
+    ):
+        os.environ["CUDA_MODULE_LOADING"] = "EAGER"
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels

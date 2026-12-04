@@ -275,6 +275,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 algo.validate_server_args,
             )
 
+    _handle_decoupled_spec(server_args)
+
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         if (
             cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DSPARK")
@@ -308,6 +310,156 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def _handle_decoupled_spec(server_args: ServerArgs) -> None:
+    """Validate the role, peer topology, and token budgets before worker launch."""
+
+    cfg = resolving_view(server_args)
+    role = getattr(cfg, "decoupled_spec_role", "null")
+    algorithm = getattr(cfg, "speculative_algorithm", None)
+
+    if role == "null":
+        if algorithm == "DECOUPLED_VERIFY":
+            raise ValueError(
+                "--speculative-algorithm DECOUPLED_VERIFY requires "
+                "--decoupled-spec-role verifier."
+            )
+        return
+    if role not in ("verifier", "drafter"):
+        raise ValueError(f"Unsupported decoupled speculative role: {role!r}.")
+
+    if role == "verifier":
+        if algorithm != "DECOUPLED_VERIFY":
+            raise ValueError(
+                "The decoupled verifier requires "
+                "--speculative-algorithm DECOUPLED_VERIFY."
+            )
+    else:
+        if algorithm is not None:
+            raise ValueError(
+                "The decoupled drafter is a plain decode engine and requires "
+                "--speculative-algorithm to be unset."
+            )
+        if cfg.tp_size != 1:
+            raise ValueError(
+                "The phase-one decoupled drafter requires tp_size == 1, "
+                f"got {cfg.tp_size}."
+            )
+        if cfg.page_size != 1:
+            raise ValueError(
+                "The phase-one decoupled drafter requires page_size == 1 for "
+                "token-granular KV rollback."
+            )
+        if getattr(cfg, "enable_linear_replayssm", False):
+            raise ValueError(
+                "The phase-one decoupled drafter requires ReplaySSM disabled "
+                "because rollback routes complete dense GDN states between slots."
+            )
+        if not cfg.disable_overlap_schedule and not cfg.disable_radix_cache:
+            raise ValueError(
+                "Decoupled drafter GPU overlap requires --disable-radix-cache; "
+                "its GPU checkpoint ring owns recurrent-state rollback."
+            )
+        if not cfg.disable_overlap_schedule and getattr(
+            cfg, "enable_mixed_chunk", False
+        ):
+            raise ValueError(
+                "Decoupled drafter overlap does not support mixed chunked "
+                "prefill because decode KV/state binding is a forward-local "
+                "GPU transaction."
+            )
+    if cfg.dp_size != 1:
+        raise ValueError(
+            f"The phase-one decoupled {role} requires dp_size == 1, got {cfg.dp_size}."
+        )
+    if cfg.pp_size != 1:
+        raise ValueError(
+            f"The phase-one decoupled {role} requires pp_size == 1, got {cfg.pp_size}."
+        )
+
+    bind_endpoint = cfg.decoupled_spec_bind_endpoint
+    connect_endpoints = cfg.decoupled_spec_connect_endpoints
+    peer_configs = getattr(cfg, "decoupled_spec_peer_configs", None)
+    rank = cfg.decoupled_spec_rank
+    if (
+        bind_endpoint is None
+        or rank is None
+        or (connect_endpoints is None and peer_configs is None)
+    ):
+        raise ValueError(
+            "--decoupled-spec-bind-endpoint, "
+            "--decoupled-spec-rank, and a peer topology are required for "
+            "decoupled speculative decoding."
+        )
+    from sglang.srt.speculative.decoupled_spec_io import DecoupledSpecIpcConfig
+
+    # Validate the complete sparse topology during argument resolution, before
+    # any scheduler subprocess or transport thread is started.
+    DecoupledSpecIpcConfig.from_raw(
+        bind_endpoint=bind_endpoint,
+        rank=rank,
+        peer_configs=peer_configs,
+        connect_endpoints=connect_endpoints,
+    )
+
+    topk = cfg.speculative_eagle_topk
+    if topk is None:
+        declare_resolution(
+            server_args, "_handle_decoupled_spec", speculative_eagle_topk=1
+        )
+    elif int(topk) != 1:
+        raise ValueError(
+            "Decoupled speculation currently requires "
+            f"--speculative-eagle-topk 1, got {topk}."
+        )
+
+    num_steps = cfg.speculative_num_steps
+    if num_steps is None or int(num_steps) <= 0:
+        raise ValueError(
+            "Decoupled speculation requires a positive "
+            "--speculative-num-steps (the linear draft count K)."
+        )
+    num_steps = int(num_steps)
+
+    if role == "drafter":
+        if cfg.max_running_requests is None:
+            declare_resolution(
+                server_args, "_handle_decoupled_spec", max_running_requests=1
+            )
+        checkpoint_slots_per_request = 2 * num_steps + 1
+        required_mamba_slots = int(cfg.max_running_requests) * (
+            checkpoint_slots_per_request + 1
+        )
+        if cfg.max_mamba_cache_size is None:
+            declare_resolution(
+                server_args,
+                "_handle_decoupled_spec",
+                max_mamba_cache_size=required_mamba_slots,
+            )
+        elif int(cfg.max_mamba_cache_size) < required_mamba_slots:
+            raise ValueError(
+                "The decoupled drafter Mamba pool cannot hold its active and "
+                "rollback checkpoint slots: "
+                f"max_mamba_cache_size={cfg.max_mamba_cache_size} "
+                f"required={required_mamba_slots}."
+            )
+
+    expected_num_verify_tokens = num_steps + 1
+    num_verify_tokens = cfg.speculative_num_draft_tokens
+    if num_verify_tokens is None:
+        declare_resolution(
+            server_args,
+            "_handle_decoupled_spec",
+            speculative_num_draft_tokens=expected_num_verify_tokens,
+        )
+    elif int(num_verify_tokens) != expected_num_verify_tokens:
+        raise ValueError(
+            "For topk=1 decoupled speculation, "
+            "--speculative-num-draft-tokens must equal "
+            "--speculative-num-steps + 1; "
+            f"got {num_verify_tokens} and {num_steps}."
+        )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
@@ -1751,6 +1903,16 @@ def _maybe_disable_adaptive(server_args: ServerArgs) -> None:
 
 def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    if cfg.speculative_algorithm == "DECOUPLED_VERIFY":
+        from sglang.srt.speculative.decoupled_verify_throughput_controller import (
+            resolve_decoupled_verify_candidate_steps,
+        )
+
+        resolve_decoupled_verify_candidate_steps(
+            cfg.speculative_adaptive_config, max_steps=cfg.speculative_num_steps
+        )
+        return
+
     from sglang.srt.speculative.adaptive_spec_params import (
         resolve_candidate_steps_from_config,
     )

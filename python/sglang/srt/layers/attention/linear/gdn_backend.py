@@ -349,6 +349,7 @@ class GDNKernelDispatcher:
         triton_kernel = TritonGDNKernel(
             round_beta_to_input_dtype=round_beta_to_input_dtype
         )
+        self.routed_decode_kernel = triton_kernel
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
@@ -1085,7 +1086,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
-        cache_indices = self.forward_metadata.mamba_cache_indices
+        cache_src_indices = (
+            self.forward_metadata.mamba_cache_src_indices
+            if self.forward_metadata.mamba_cache_src_indices is not None
+            else self.forward_metadata.mamba_cache_indices
+        )
+        cache_dst_indices = (
+            self.forward_metadata.mamba_cache_dst_indices
+            if self.forward_metadata.mamba_cache_dst_indices is not None
+            else self.forward_metadata.mamba_cache_indices
+        )
         # GDN ReplaySSM (slice 1a): per-layer ring slices + the once-per-forward
         # per-row write cursor. All None unless --enable-linear-replayssm, so the
         # legacy dispatch below is byte-identical when the flag is off.
@@ -1098,6 +1108,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_k = layer_cache.replayssm_k
         replayssm_g = layer_cache.replayssm_g
 
+        cache_indices = cache_dst_indices
+        routed = cache_src_indices is not cache_dst_indices
+        # The Triton kernels can read and commit to separate recurrent slots.
+        decode = (
+            self.kernel_dispatcher.routed_decode_kernel
+            if routed
+            else self.kernel_dispatcher
+        )
+        route_kwargs = {"final_state_indices": cache_dst_indices} if routed else {}
         return_z = False
         conv_already_applied = False
         if isinstance(mixed_qkv, tuple):
@@ -1117,7 +1136,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     activation=layer.activation,
                 )
             )
-            if eligible:
+            if eligible and not routed:
                 qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
                 fused_backend = "triton_direct_oracle_exact"
                 if not _fused_decode_proj_conv_logged:
@@ -1252,13 +1271,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer.conv_weights,
                 layer.bias,
                 layer.activation,
-                conv_state_indices=cache_indices,
+                **(
+                    dict(
+                        conv_state_src_indices=cache_src_indices,
+                        conv_state_dst_indices=cache_dst_indices,
+                    )
+                    if routed
+                    else dict(conv_state_indices=cache_indices)
+                ),
             )
 
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
-        if self.kernel_dispatcher.supports_packed_decode:
-            core_attn_out = self.kernel_dispatcher.packed_decode(
+        if decode.supports_packed_decode:
+            core_attn_out = decode.packed_decode(
                 mixed_qkv=mixed_qkv,
                 a=a,
                 b=b,
@@ -1266,7 +1292,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 dt_bias=layer.dt_bias,
                 scale=layer.head_k_dim**-0.5,
                 ssm_states=ssm_states,
-                cache_indices=cache_indices,
+                cache_indices=cache_src_indices,
+                **route_kwargs,
                 num_v_heads=layer.num_v_heads,
                 head_v_dim=layer.head_v_dim,
                 replayssm_d=replayssm_d,
@@ -1291,7 +1318,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
         value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
 
-        core_attn_out = self.kernel_dispatcher.decode(
+        core_attn_out = decode.decode(
             q=query,
             k=key,
             v=value,
@@ -1300,7 +1327,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             ssm_states=ssm_states,
-            cache_indices=cache_indices,
+            cache_indices=cache_src_indices,
+            **route_kwargs,
             query_start_loc=query_start_loc,
         )
 

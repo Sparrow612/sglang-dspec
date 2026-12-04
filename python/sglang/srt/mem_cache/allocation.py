@@ -813,6 +813,11 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
             ),
         )
 
+    # The GPU-owned drafter binds this single-page candidate after reconciling
+    # the authoritative logical position on the forward stream.
+    if batch.defer_decode_kv_binding:
+        return out_cache_loc
+
     # Write to req_to_token_pool (alloc_decode already did when fused_write)
     if not fused_write:
         if batch.model_config.is_encoder_decoder:

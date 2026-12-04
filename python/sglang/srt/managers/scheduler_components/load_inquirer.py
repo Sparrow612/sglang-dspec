@@ -10,6 +10,7 @@ from sglang.srt.disaggregation.mode import (
     current_disaggregation_mode,
 )
 from sglang.srt.managers.load_snapshot import (
+    DecodeMetricsWindow,
     DisaggregationMetrics,
     LoadSnapshot,
     LoRAMetrics,
@@ -56,6 +57,7 @@ class SchedulerLoadInquirer:
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
+    get_decode_metrics_windows: Callable[[], tuple[DecodeMetricsWindow, ...]] = tuple
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -178,6 +180,8 @@ class SchedulerLoadInquirer:
                     / self.get_spec_total_num_forward_ct()
                 ),
                 accept_rate=stats.spec_accept_rate,
+                draft_occupancy_rate=stats.spec_draft_occupancy_rate,
+                proposed_draft_length=stats.spec_proposed_draft_length,
             )
 
         lora = None
@@ -289,4 +293,5 @@ class SchedulerLoadInquirer:
             total_backuped_tokens=backuped_tokens,
             total_backup_dropped_tokens=backup_dropped_tokens,
             decode_moments=decode_moments,
+            decode_metrics_windows=list(self.get_decode_metrics_windows()) or None,
         )

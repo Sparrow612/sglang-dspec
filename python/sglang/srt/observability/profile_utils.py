@@ -343,6 +343,11 @@ class _ProfilerTorch(_ProfilerConcreteBase):
             record_shapes=(
                 self.record_shapes if self.record_shapes is not None else False
             ),
+            experimental_config=(
+                torch.profiler._ExperimentalConfig(profile_all_threads=True)
+                if not _is_npu
+                else None
+            ),
             on_trace_ready=(
                 NPUTraceHandler.get_on_trace_ready(self.output_dir) if _is_npu else None
             ),

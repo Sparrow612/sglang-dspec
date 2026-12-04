@@ -549,6 +549,7 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    decoupled_spec_manager = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
@@ -796,6 +797,8 @@ class Scheduler(
 
         # Init PD disaggregation; its queues take the request retirer.
         self.init_disaggregation()
+
+        self.maybe_init_decoupled_spec_manager(port_args)
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -2021,6 +2024,32 @@ class Scheduler(
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
+    def maybe_init_decoupled_spec_manager(self, port_args: PortArgs) -> None:
+        self.decoupled_spec_manager = None
+        role = get_disagg().decoupled_spec_role
+        if role == "null":
+            return
+        config = port_args.decoupled_spec_ipc_config
+        if config is None:
+            raise RuntimeError(
+                "Active decoupled-spec role is missing its IPC configuration."
+            )
+        if role == "verifier":
+            from sglang.srt.managers.scheduler_components.decoupled_spec.verifier import (
+                DecoupledVerifyManager,
+            )
+
+            self.decoupled_spec_manager = DecoupledVerifyManager(self, config)
+            return
+        if role == "drafter":
+            from sglang.srt.managers.scheduler_components.decoupled_spec.draft import (
+                DecoupledDraftManager,
+            )
+
+            self.decoupled_spec_manager = DecoupledDraftManager(self, config)
+            return
+        raise ValueError(f"Unsupported decoupled-spec role: {role!r}")
+
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
             self.tp_worker.model_runner.ngram_embedding_manager
@@ -2273,6 +2302,8 @@ class Scheduler(
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
+        if self.decoupled_spec_manager is not None:
+            self.decoupled_spec_manager.close()
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
         self.tree_cache.release_host_resources()
@@ -2364,6 +2395,8 @@ class Scheduler(
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
+            if self.decoupled_spec_manager is not None:
+                plan = self.decoupled_spec_manager.adjust_plan(plan)
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
@@ -2372,6 +2405,11 @@ class Scheduler(
             if batch:
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
+            elif (
+                self.decoupled_spec_manager is not None
+                and self.decoupled_spec_manager.on_no_batch()
+            ):
+                pass
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self._sched_idled = True
@@ -2424,6 +2462,8 @@ class Scheduler(
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
+            if self.decoupled_spec_manager is not None:
+                plan = self.decoupled_spec_manager.adjust_plan(plan)
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
@@ -2442,8 +2482,12 @@ class Scheduler(
                 if not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
-                # When the server is idle, do self-check and re-init some states
-                self.on_idle()
+                if not (
+                    self.decoupled_spec_manager is not None
+                    and self.decoupled_spec_manager.on_no_batch()
+                ):
+                    # When the server is idle, do self-check and re-init some states
+                    self.on_idle()
 
             # Update last_batch
             self.last_batch = batch
@@ -2467,6 +2511,19 @@ class Scheduler(
                 last_batch_is_extend = last_batch.forward_mode.is_extend()
             if last_batch_is_extend:
                 return True
+
+        # Strict GPU selection can wait for the drafter to reconcile the last
+        # VerifyCommit. Send it before launching another verify: first-use CUDA
+        # work on the host may synchronize with the waiting selection kernel.
+        if (
+            last_batch.spec_algorithm.is_decoupled_verify()
+            and not envs.SGLANG_DECOUPLED_SPEC_ALLOW_PARTIAL.get()
+            and (
+                last_batch.forward_mode.is_extend()
+                or last_batch.forward_mode.is_decode()
+            )
+        ):
+            return True
 
         # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
@@ -2584,6 +2641,8 @@ class Scheduler(
         self.flush_wrapper.check_pending()
         if self.external_corpus_manager is not None:
             self.external_corpus_manager.check_pending_load()
+        if self.decoupled_spec_manager is not None:
+            self.decoupled_spec_manager.process_pending_controls()
 
         # A runtime PD role switch rebuilt the disaggregation structures for a new
         # role. The response has already been sent above; now break out of the
@@ -3126,6 +3185,7 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self._get_total_prefill_busy_us(),
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_decode_metrics_windows=self.metrics_reporter.get_decode_metrics_windows,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
@@ -4536,6 +4596,8 @@ class Scheduler(
             self.abort_request(AbortReq(rid=req.rid))
             return
 
+        if self.decoupled_spec_manager is not None:
+            self.decoupled_spec_manager.abort_request(req)
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
@@ -4659,7 +4721,10 @@ class Scheduler(
         if (
             not self.enable_hisparse
             and last_batch
-            and last_batch.forward_mode.is_extend()
+            and (
+                last_batch.forward_mode.is_extend()
+                or last_batch.forward_mode.is_decode()
+            )
         ):
             if last_batch.chunked_req is not None:
                 # In the context pipeline parallelism, after the last chunk, the current microbatch still track outdated chunked_req.
@@ -5028,6 +5093,10 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
+            # Draft mirrors never self-terminate (max_new_tokens=1<<30). Admit
+            # them against prompt KV/Mamba capacity without reserving future
+            # decode tokens, so every verifier request can draft in parallel.
+            ignore_decode_budget=(get_disagg().decoupled_spec_role == "drafter"),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
@@ -5347,6 +5416,8 @@ class Scheduler(
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
+                if self.decoupled_spec_manager is not None:
+                    self.decoupled_spec_manager.prepare_decode_allocation(running_batch)
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
@@ -5542,6 +5613,12 @@ class Scheduler(
             batch.batch_is_full = False
             return batch
 
+        if self.decoupled_spec_manager is not None:
+            batch = self.decoupled_spec_manager.sleep_overrun_requests(batch)
+            if batch.is_empty():
+                batch.batch_is_full = False
+                return batch
+
         if self.uocr_runtime is not None:
             # Retained document windows yield to running requests before retraction.
             self.uocr_runtime.free_for_decode(batch)
@@ -5556,6 +5633,8 @@ class Scheduler(
         if kv_full_retract_flag or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
+            if self.decoupled_spec_manager is not None:
+                self.decoupled_spec_manager.before_decode_retraction(batch)
             if self.decode_offload_manager is not None:
                 # Pending offload copies may still read the device KV that retraction frees.
                 self.decode_offload_manager.drain_before_retraction()
@@ -5570,6 +5649,12 @@ class Scheduler(
             retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(
                 self.request_retirer
             )
+            if self.decoupled_spec_manager is not None:
+                retracted_reqs, reqs_to_abort = (
+                    self.decoupled_spec_manager.handle_retracted_requests(
+                        retracted_reqs, reqs_to_abort
+                    )
+                )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
             mamba_num_gained = (
@@ -5620,6 +5705,8 @@ class Scheduler(
             return batch
 
         # Update batch tensors
+        if self.decoupled_spec_manager is not None:
+            self.decoupled_spec_manager.prepare_decode_allocation(batch)
         batch.prepare_for_decode()
         return batch
 
@@ -5773,6 +5860,9 @@ class Scheduler(
             for req in batch.reqs:
                 self.maybe_send_cached_prefix(req, allow_send=not load_pending)
 
+        if self.decoupled_spec_manager is not None:
+            self.decoupled_spec_manager.prepare_batch(batch)
+
         # Run forward
         if self.is_generation:
             self._set_sampling_launch_state(batch)
@@ -5802,6 +5892,8 @@ class Scheduler(
                     input_ids_from_graph = self.resolve_forward_inputs(
                         batch, self.future_map
                     )
+                    if self.decoupled_spec_manager is not None:
+                        self.decoupled_spec_manager.prepare_forward(batch)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -5822,8 +5914,17 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
-                        # Deferred decode graph I/O owns this step's relay.
-                        if batch.spec_algorithm.is_none() and not input_ids_from_graph:
+                        decoupled_published = (
+                            self.decoupled_spec_manager is not None
+                            and self.decoupled_spec_manager.finish_forward(
+                                batch, batch_result
+                            )
+                        )
+                        if (
+                            batch.spec_algorithm.is_none()
+                            and not input_ids_from_graph
+                            and not decoupled_published
+                        ):
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
                         # (cross-stream tensor lifetime; pinned in the same
@@ -5842,9 +5943,21 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
-                        self._relay_forward_payload(batch, future_indices, batch_result)
-                        if _is_hip:
+                        gpu_managed_draft_result = (
+                            batch_result.decoupled_draft_gpu_managed
+                        )
+                        batch_result.copy_done = (
+                            None
+                            if gpu_managed_draft_result
+                            else self.device_module.Event()
+                        )
+                        if not decoupled_published:
+                            self._relay_forward_payload(
+                                batch, future_indices, batch_result
+                            )
+                        if gpu_managed_draft_result:
+                            pass
+                        elif _is_hip:
                             # Cross-stream sync costs more than the tiny D2H it
                             # overlaps.
                             batch_result.copy_to_cpu(
@@ -6230,7 +6343,18 @@ class Scheduler(
             snapshot=snapshot,
         )
 
-        if batch.forward_mode.is_decode():
+        decoupled_result_handled = False
+        if self.decoupled_spec_manager is not None:
+            # The GPU-authoritative drafter consumes compact ownership results
+            # without maintaining Req.output_ids as a second token transcript.
+            decoupled_result_handled = (
+                self.decoupled_spec_manager.before_process_batch_result(batch, result)
+                is True
+            )
+
+        if decoupled_result_handled:
+            pass
+        elif batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
@@ -6249,6 +6373,8 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
+        if self.decoupled_spec_manager is not None:
+            self.decoupled_spec_manager.after_process_batch_result(batch, result)
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.
@@ -6575,6 +6701,8 @@ class Scheduler(
             # its request row; a flush would free it.
             idle &= not any(r.kv.holds_kv for r in self.waiting_queue)
         idle &= not any(lists.get(name) for name in busy_lists)
+        if self.decoupled_spec_manager is not None:
+            idle &= not self.decoupled_spec_manager.has_pending_work()
 
         if not for_health_check:
             idle &= not self.request_receiver.has_pending()
@@ -6974,6 +7102,8 @@ class Scheduler(
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
         is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
         for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
+            if self.decoupled_spec_manager is not None:
+                self.decoupled_spec_manager.abort_request(req)
             if is_prefill:
                 # A PD prefill request may hold KV its sender still reads; abort
                 # the sender before that KV is freed.
@@ -7006,6 +7136,8 @@ class Scheduler(
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
+                if self.decoupled_spec_manager is not None:
+                    self.decoupled_spec_manager.abort_request(req)
                 if recv_req.abort_message:
                     # Timeout aborts carry an SLA message + 503 for the client.
                     req.request_finish(
@@ -7118,6 +7250,11 @@ class Scheduler(
             # Transferred requests wait for a slot holding their row and KV;
             # retract them too, so their KV is rebuilt under the new weights.
             retract_reqs += [r for r in self.waiting_queue if r.kv.holds_kv]
+
+        if self.decoupled_spec_manager is not None:
+            retract_reqs = self.decoupled_spec_manager.prepare_pause_retract(
+                retract_reqs
+            )
 
         # The chunked, a staged or a dLLM request may also sit in a batch.
         retract_reqs = list(dict.fromkeys(retract_reqs))

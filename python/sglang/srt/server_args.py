@@ -872,20 +872,11 @@ class PortArgs:
 
         decoupled_spec_ipc_config = None
         if server_args.decoupled_spec_role != "null":
-            if (
-                server_args.decoupled_spec_bind_endpoint is None
-                or server_args.decoupled_spec_connect_endpoints is None
-                or server_args.decoupled_spec_rank is None
-            ):
-                raise ValueError(
-                    "--decoupled-spec-bind-endpoint, "
-                    "--decoupled-spec-connect-endpoints, and "
-                    "--decoupled-spec-rank are required for decoupled speculative decoding."
-                )
-            decoupled_spec_ipc_config = DecoupledSpecIpcConfig(
+            decoupled_spec_ipc_config = DecoupledSpecIpcConfig.from_raw(
                 bind_endpoint=server_args.decoupled_spec_bind_endpoint,
-                connect_endpoints=tuple(server_args.decoupled_spec_connect_endpoints),
-                rank=int(server_args.decoupled_spec_rank),
+                rank=server_args.decoupled_spec_rank,
+                peer_configs=server_args.decoupled_spec_peer_configs,
+                connect_endpoints=server_args.decoupled_spec_connect_endpoints,
             )
 
         if not attn_dp_enabled_of(cfg):

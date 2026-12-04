@@ -4137,6 +4137,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             num_cap_tokens=row("spec_num_cap_tokens"),
             num_block_accept_tokens=row("spec_num_block_accept_tokens"),
             correct_drafts_histogram=row("spec_correct_drafts_histogram"),
+            num_proposed_drafts=row("spec_num_proposed_drafts"),
+            proposed_drafts_histogram=row("spec_proposed_drafts_histogram"),
             cap_lens_histogram=row("spec_cap_lens_histogram"),
         )
 

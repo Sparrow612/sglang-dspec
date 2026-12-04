@@ -105,7 +105,12 @@ const SECTIONS: &[Section] = &[
         field: "speculative",
         include: "spec",
         prometheus_prefix: "spec",
-        fields: &[("accept_length", None), ("accept_rate", None)],
+        fields: &[
+            ("accept_length", None),
+            ("accept_rate", None),
+            ("draft_occupancy_rate", Some(Zero::Float)),
+            ("proposed_draft_length", Some(Zero::Float)),
+        ],
     },
     Section {
         field: "lora",
@@ -299,6 +304,120 @@ fn read_snapshots(path: &Path, dp_size: usize, ranks: &[usize]) -> Vec<rmpv::Val
         .collect()
 }
 
+// Shared-memory windows use positional msgpack arrays. Their JSON rendering
+// names the fields and leaves out measurements owned by the other role.
+#[derive(Deserialize, serde::Serialize)]
+struct IntegerHistogram {
+    offset: i64,
+    counts: Vec<i64>,
+    #[serde(default)]
+    underflow_count: i64,
+    #[serde(default)]
+    overflow_count: i64,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct LatencyHistogram {
+    count: i64,
+    sum_us: i64,
+    bucket_upper_bounds_us: Vec<i64>,
+    bucket_counts: Vec<i64>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct DraftTailSelectMetrics {
+    num_select_rows: i64,
+    num_select_valid_rows: i64,
+    reason_counts: Value,
+    selected_draft_length_histogram: IntegerHistogram,
+    raw_draft_tail_length_histogram: IntegerHistogram,
+    consumable_draft_tail_length_histogram: IntegerHistogram,
+    logical_delta_histogram: IntegerHistogram,
+    pending_prefix_length_histogram: IntegerHistogram,
+    #[serde(default)]
+    num_publish_seq_initial: i64,
+    #[serde(default)]
+    num_publish_seq_same: i64,
+    #[serde(default)]
+    num_publish_seq_advance: i64,
+    #[serde(default)]
+    num_pending_prefix_fast_forwards: i64,
+    #[serde(default)]
+    num_protocol_errors: i64,
+    #[serde(default)]
+    num_seqlock_retry_rows: i64,
+    #[serde(default)]
+    num_seqlock_retries: i64,
+    #[serde(default)]
+    max_seqlock_retries: i64,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct DraftTransportMetrics {
+    num_draft_result_frames: i64,
+    num_draft_result_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_send_queue_latency_us: Option<LatencyHistogram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_send_queue_depth_max: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_receive_to_gpu_publish_enqueue_latency_us: Option<LatencyHistogram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_gpu_publish_completion_latency_us: Option<LatencyHistogram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_transport_one_way_latency_us: Option<LatencyHistogram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_result_ready_to_receive_latency_us: Option<LatencyHistogram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_publish_staging_slots_max: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock_sync_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock_error_bound_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_clock_sync_valid_peers: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_clock_sync_invalid_peers: Option<i64>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct DecoupledSpecDecodeMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tail_select: Option<DraftTailSelectMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<DraftTransportMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adaptive_verify: Option<Value>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct DecodeMetricsWindow {
+    window_id: i64,
+    end_time: f64,
+    num_decode_iters: i64,
+    iter_latency_ms: f64,
+    #[serde(default)]
+    num_decode_rows: i64,
+    #[serde(default)]
+    sum_context_lens: i64,
+    #[serde(default)]
+    mean_batch_size: Option<f64>,
+    #[serde(default)]
+    mean_context_length: Option<f64>,
+    #[serde(default)]
+    num_verify_rows: i64,
+    #[serde(default)]
+    num_accept_tokens: i64,
+    #[serde(default)]
+    num_proposed_drafts: i64,
+    #[serde(default)]
+    accept_length: Option<f64>,
+    #[serde(default)]
+    proposed_draft_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decoupled_spec: Option<DecoupledSpecDecodeMetrics>,
+}
+
 /// Python `LoadSnapshot.to_dict`: every flat field, then each present section
 /// the include set selects (`None` selects all). `None` for a payload Python's
 /// decoder would reject.
@@ -321,6 +440,14 @@ fn to_dict(
         };
         load.insert(name.to_owned(), value);
     }
+    let windows = match get("decode_metrics_windows") {
+        Some(value) if !value.is_nil() => {
+            let windows: Vec<DecodeMetricsWindow> = rmpv::ext::from_value(value.clone()).ok()?;
+            serde_json::to_value(windows).ok()?
+        }
+        _ => Value::Null,
+    };
+    load.insert("decode_metrics_windows".into(), windows);
     for section in SECTIONS {
         let selected = include.is_none_or(|include| include.contains(section.include));
         let Some(values) = get(section.field).filter(|value| !value.is_nil()) else {

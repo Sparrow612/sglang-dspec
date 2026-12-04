@@ -38,6 +38,7 @@ import tqdm
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -138,7 +139,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_flags,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -216,6 +223,20 @@ def build_replay_fb_view(
     Subsumes the _replay_forward_batch side channel that DSV4 used to
     read out-of-band before the init_forward_metadata 3-method ABC.
     """
+    route_src = forward_batch.mamba_cache_src_indices
+    route_dst = forward_batch.mamba_cache_dst_indices
+    if (route_src is None) != (route_dst is None):
+        raise ValueError(
+            "mamba_cache_src_indices and mamba_cache_dst_indices must be "
+            "provided together"
+        )
+    if route_src is not None:
+        # Decoupled route tensors already live in an immutable launch ring.
+        # The Mamba backend stages/casts them directly into its captured int32
+        # src/dst buffers, so a graph-registry copy would be a redundant hop.
+        if route_src.numel() != raw_bs or route_dst.numel() != raw_bs:
+            raise ValueError("Mamba cache route tensors must match the raw batch")
+
     return SimpleNamespace(
         batch_size=bs,
         forward_mode=capture_forward_mode,
@@ -224,6 +245,8 @@ def build_replay_fb_view(
         positions=buffers.positions[:num_tokens],
         req_pool_indices=buffers.req_pool_indices[:bs],
         seq_lens=buffers.seq_lens[:bs],
+        mamba_cache_src_indices=route_src,
+        mamba_cache_dst_indices=route_dst,
         seq_lens_sum=(
             None
             if forward_batch.seq_lens_sum is None
@@ -326,6 +349,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         speculative_num_draft_tokens: Optional[int] = None,
         record_nolora_graph: bool = False,
     ):
+        self.enable_mamba_cache_routing = (
+            get_disagg().decoupled_spec_role == "drafter"
+            and mambaish_config(model_runner.model_config) is not None
+        )
         super().__init__(model_runner)
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
@@ -573,6 +600,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_tokens_per_req=self.captured_req_width,
             cache_loc_dtype=self._cache_loc_dtype(),
             enable_mamba_track=enable_mamba_track,
+            enable_mamba_cache_routing=False,
             ne_token_table=(
                 model_runner.ngram_embedding_manager.table
                 if self.use_ngram_embedding
@@ -617,6 +645,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             seq_len_fill_value=self.seq_len_fill_value,
             cache_loc_dtype=self._cache_loc_dtype(),
             enable_mamba_track=enable_mamba_track,
+            enable_mamba_cache_routing=False,
             is_encoder_decoder=self.is_encoder_decoder,
             encoder_len_fill_value=self.encoder_len_fill_value,
             enable_num_token_non_padded=enable_num_token_non_padded(),
@@ -1781,6 +1810,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 bs=bs, num_tokens=padded_num_tokens
             )
 
+        if self.enable_mamba_cache_routing and (
+            forward_batch.mamba_cache_src_indices is None
+            or forward_batch.mamba_cache_dst_indices is None
+        ):
+            raise ValueError(
+                "Decoupled drafter decode requires both recurrent-state routes"
+            )
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
@@ -2297,6 +2333,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if (
             self.model_runner.spec_algorithm.is_eagle()
             or self.model_runner.spec_algorithm.is_standalone()
+            or self.model_runner.spec_algorithm.is_decoupled_verify()
         ):
             from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
@@ -2305,7 +2342,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else:
                 capture_mode = (
                     CaptureHiddenMode.NULL
-                    if self.model_runner.spec_algorithm.is_standalone()
+                    if (
+                        self.model_runner.spec_algorithm.is_standalone()
+                        or self.model_runner.spec_algorithm.is_decoupled_verify()
+                    )
                     else CaptureHiddenMode.FULL
                 )
                 spec_info = EagleVerifyInput(
@@ -2323,12 +2363,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     seq_lens_sum=None,
                     seq_lens_cpu=None,
                 )
-                # MTP models (e.g. deepseek_nextn) read spec_info.hidden_states
-                spec_info.hidden_states = torch.zeros(
-                    (num_tokens, self.model_runner.model_config.hidden_size),
-                    dtype=self.model_runner.dtype,
-                    device=self.model_runner.device,
-                )
+                if not self.model_runner.spec_algorithm.is_decoupled_verify():
+                    # MTP models (e.g. deepseek_nextn) read spec_info.hidden_states
+                    spec_info.hidden_states = torch.zeros(
+                        (num_tokens, self.model_runner.model_config.hidden_size),
+                        dtype=self.model_runner.dtype,
+                        device=self.model_runner.device,
+                    )
         elif self.model_runner.spec_algorithm.uses_block_verify():
             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
             from sglang.srt.speculative.dflash_utils import (

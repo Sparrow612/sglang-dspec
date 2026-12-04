@@ -49,6 +49,7 @@ class SpeculativeAlgorithm(Enum):
     dispatch uniformly without isinstance checks.
     """
 
+    DECOUPLED_VERIFY = auto()
     DFLASH = auto()
     UNO = auto()
     DSPARK = auto()
@@ -152,6 +153,9 @@ class SpeculativeAlgorithm(Enum):
     def is_ngram(self) -> bool:
         return self == SpeculativeAlgorithm.NGRAM
 
+    def is_decoupled_verify(self) -> bool:
+        return self == SpeculativeAlgorithm.DECOUPLED_VERIFY
+
     def supports_target_verify_for_draft(self) -> bool:
         return self.is_dflash_family()
 
@@ -195,10 +199,8 @@ class SpeculativeAlgorithm(Enum):
         )
 
     def has_draft_kv(self) -> bool:
-        """Whether the draft phase writes KV chains. NGRAM does not (its tree
-        lives only in the verify mask), so per-decode KV sizing needs no
-        per-topk page rounding; see get_decode_ahead."""
-        return not self.is_ngram()
+        """Whether drafting writes a local KV chain used by get_decode_ahead."""
+        return not (self.is_ngram() or self.is_decoupled_verify())
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
@@ -206,10 +208,13 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle()
 
     def has_draft_model(self) -> bool:
-        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
-        propose without a draft model of their own."""
+        """Whether the worker builds a local draft model runner."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.is_ngram()
+            or self.is_uno()
+            or self.is_dfly()
+            or self.is_decoupled_verify()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -319,7 +324,7 @@ class SpeculativeAlgorithm(Enum):
         cfg = resolving_view(server_args)
         if cfg.speculative_num_draft_tokens is None:
             return None
-        if not cfg.speculative_adaptive:
+        if self.is_decoupled_verify() or not cfg.speculative_adaptive:
             return cfg.speculative_num_draft_tokens
 
         from sglang.srt.speculative.adaptive_spec_params import (
@@ -365,6 +370,13 @@ class SpeculativeAlgorithm(Enum):
         platform_worker_cls = self.get_platform_worker_cls()
         if platform_worker_cls is not None:
             return platform_worker_cls
+
+        if self.is_decoupled_verify():
+            from sglang.srt.speculative.decoupled_verify_worker import (
+                DecoupledVerifyWorker,
+            )
+
+            return DecoupledVerifyWorker
 
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
@@ -547,7 +559,11 @@ def create_dummy_verify_input(
     spec = get_spec_config()
 
     spec_info = None
-    if spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
+    if (
+        spec_algorithm.is_eagle()
+        or spec_algorithm.is_standalone()
+        or spec_algorithm.is_decoupled_verify()
+    ):
         from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
         if is_draft_worker:
@@ -564,7 +580,9 @@ def create_dummy_verify_input(
                 spec_steps=spec.speculative_num_steps,
                 topk=spec.speculative_eagle_topk,
                 draft_token_num=spec.speculative_num_draft_tokens,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
+                capture_hidden_mode=CaptureHiddenMode.NULL
+                if spec_algorithm.is_decoupled_verify()
+                else CaptureHiddenMode.FULL,
                 seq_lens_sum=None,
                 seq_lens_cpu=None,
             )

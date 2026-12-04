@@ -14,6 +14,7 @@ import msgspec
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import EPLB_BALANCEDNESS_WINDOW_SIZES
+from sglang.srt.managers.load_snapshot import DecodeMetricsWindow
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.prefill_busy_clock import (
     PrefillBusyClock,
@@ -73,6 +74,7 @@ _SPEC_DECODE_SNAPSHOT_ALGORITHMS = (
     SpeculativeAlgorithm.STANDALONE,
 )
 ENABLE_METRICS_DEVICE_TIMER = envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.get()
+DECODE_METRICS_WINDOW_HISTORY = 64
 CACHE_HIT_RATE_WINDOW_SECONDS = envs.SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS.get()
 # gen_throughput is computed only on decode-stats ticks; when decode is starved
 # (e.g. long chunked-prefill stretches) the last window's value would otherwise
@@ -279,7 +281,10 @@ class SchedulerMetricsReporter:
         Mirrors the pause-path zeroing in Scheduler.pause_generation: a stale
         decode window must not keep exporting its throughput forever.
         """
-        if now - self.last_decode_stats_tic > GEN_THROUGHPUT_STALENESS_SECONDS:
+        if (
+            self.last_decode_stats_tic is None
+            or now - self.last_decode_stats_tic > GEN_THROUGHPUT_STALENESS_SECONDS
+        ):
             self.last_gen_throughput = 0.0
         return self.last_gen_throughput
 
@@ -287,7 +292,7 @@ class SchedulerMetricsReporter:
         # Basic stats
         self.forward_ct_decode = 0
         self.num_generated_tokens = 0
-        self.last_decode_stats_tic = time.perf_counter()
+        self.last_decode_stats_tic: Optional[float] = None
         self.last_prefill_stats_tic = time.perf_counter()
         self.last_gen_throughput: float = 0.0
         self.last_input_throughput: float = 0.0
@@ -305,6 +310,8 @@ class SchedulerMetricsReporter:
         self.spec_num_accept_tokens = 0  # per-log-interval
         self.spec_num_correct_drafts = 0
         self.spec_num_forward_ct = 0
+        self.spec_nominal_drafts_ct = 0
+        self.spec_proposed_drafts_ct = 0
         self.spec_total_num_accept_tokens = 0  # lifetime
         self.spec_total_num_forward_ct = 0
         self.spec_num_block_accept_tokens = 0
@@ -316,6 +323,7 @@ class SchedulerMetricsReporter:
 
         self.enable_mfu_metrics = False
         self.decode_log_interval = get_observability().decode_log_interval
+        self._init_decode_metrics_windows()
 
         if self.enable_metrics:
             self.enable_mfu_metrics = get_observability().enable_mfu_metrics
@@ -565,12 +573,123 @@ class SchedulerMetricsReporter:
         num_accept_tokens: int,
         num_block_accept_tokens: int = 0,
         num_cap_tokens: int = 0,
+        *,
+        num_proposed_drafts: Optional[int] = None,
+        num_nominal_drafts: Optional[int] = None,
     ):
+        if num_nominal_drafts is None:
+            spec = get_spec()
+            width = spec.speculative_num_draft_tokens
+            num_nominal_drafts = bs * (
+                (width - 1) if width else (spec.speculative_num_steps or 0)
+            )
+        self.spec_nominal_drafts_ct += num_nominal_drafts
+        self.spec_proposed_drafts_ct += (
+            num_nominal_drafts if num_proposed_drafts is None else num_proposed_drafts
+        )
         self.spec_num_accept_tokens += num_accept_tokens
         self.spec_num_correct_drafts += num_correct_drafts
         self.spec_num_forward_ct += bs
         self.spec_num_block_accept_tokens += num_block_accept_tokens
         self.spec_num_cap_tokens += num_cap_tokens
+
+    def _init_decode_metrics_windows(self) -> None:
+        self.decode_metrics_window_id = 0
+        self.decode_metrics_windows = deque(maxlen=DECODE_METRICS_WINDOW_HISTORY)
+        self._pending_decoupled_decode_metrics_window = None
+        self.decode_window_num_rows = 0
+        self.decode_window_sum_context_lens = 0
+
+    def get_decode_metrics_windows(self) -> tuple[DecodeMetricsWindow, ...]:
+        return tuple(self.decode_metrics_windows)
+
+    def _record_decode_metrics_window(
+        self,
+        *,
+        elapsed_s: float,
+        num_decode_iters: int,
+        num_decode_rows: int,
+        sum_context_lens: int,
+        num_verify_rows: int,
+        num_accept_tokens: int,
+        num_proposed_drafts: int,
+    ) -> None:
+        """Freeze one CPU-only decode window for load-snapshot consumers."""
+        if elapsed_s <= 0 or num_decode_iters <= 0:
+            return
+        scheduler = getattr(self, "scheduler", None)
+        manager = (
+            None
+            if scheduler is None
+            else getattr(scheduler, "decoupled_spec_manager", None)
+        )
+        self.decode_metrics_window_id += 1
+        window = DecodeMetricsWindow(
+            window_id=self.decode_metrics_window_id,
+            end_time=time.time(),
+            num_decode_iters=num_decode_iters,
+            iter_latency_ms=elapsed_s * 1000.0 / num_decode_iters,
+            num_decode_rows=num_decode_rows,
+            sum_context_lens=sum_context_lens,
+            mean_batch_size=(
+                num_decode_rows / num_decode_iters if num_decode_iters > 0 else None
+            ),
+            mean_context_length=(
+                sum_context_lens / num_decode_rows if num_decode_rows > 0 else None
+            ),
+            num_verify_rows=num_verify_rows,
+            num_accept_tokens=num_accept_tokens,
+            num_proposed_drafts=num_proposed_drafts,
+            accept_length=(
+                num_accept_tokens / num_verify_rows if num_verify_rows > 0 else None
+            ),
+            proposed_draft_length=(
+                num_proposed_drafts / num_verify_rows if num_verify_rows > 0 else None
+            ),
+        )
+        if manager is None:
+            self.decode_metrics_windows.append(window)
+            return
+        if getattr(self, "_pending_decoupled_decode_metrics_window", None) is not None:
+            raise RuntimeError(
+                "A decoupled-spec decode metrics window crossed two boundaries "
+                "without result finalization."
+            )
+        # BatchResultProcessor owns the async D2H completion barrier. Defer the
+        # selector/transport drain until manager.after_process_batch_result.
+        self._pending_decoupled_decode_metrics_window = window
+
+    def finish_decoupled_decode_metrics_window(self) -> None:
+        """Finalize a pending window after the standard result-copy barrier."""
+
+        window = getattr(self, "_pending_decoupled_decode_metrics_window", None)
+        if window is None:
+            return
+        manager = getattr(self.scheduler, "decoupled_spec_manager", None)
+        if manager is None:
+            raise RuntimeError(
+                "A pending decoupled-spec metrics window lost its manager."
+            )
+        decoupled_spec = manager.take_decode_metrics_window()
+        tail_select = None if decoupled_spec is None else decoupled_spec.tail_select
+        if (
+            tail_select is not None
+            and tail_select.num_select_rows != window.num_verify_rows
+        ):
+            raise RuntimeError(
+                "Decoupled-spec selector rows do not align with the decode window: "
+                f"window_id={window.window_id} "
+                f"select_rows={tail_select.num_select_rows} "
+                f"verify_rows={window.num_verify_rows}"
+            )
+        self.decode_metrics_windows.append(
+            msgspec.structs.replace(
+                window,
+                end_time=time.time(),
+                decoupled_spec=decoupled_spec,
+            )
+        )
+        self._pending_decoupled_decode_metrics_window = None
 
     def _init_estimated_perf_constants(self) -> None:
         model_config = self.scheduler.model_config
@@ -724,6 +843,22 @@ class SchedulerMetricsReporter:
         return ""
 
     def reset_metrics(self):
+        self.last_decode_stats_tic = None
+        self.spec_nominal_drafts_ct = 0
+        self.spec_proposed_drafts_ct = 0
+        self.decode_window_num_rows = 0
+        self.decode_window_sum_context_lens = 0
+        scheduler = getattr(self, "scheduler", None)
+        manager = (
+            None
+            if scheduler is None
+            else getattr(scheduler, "decoupled_spec_manager", None)
+        )
+        if manager is not None:
+            # A cache flush starts a new formal measurement interval. Discard
+            # the partial native exchange window so it cannot leak across it.
+            manager.take_decode_metrics_window()
+        self._pending_decoupled_decode_metrics_window = None
         self.forward_ct_decode = 0
         self.num_generated_tokens = 0
         self.spec_num_accept_tokens = 0
@@ -914,6 +1049,13 @@ class SchedulerMetricsReporter:
     ):
         batch = running_batch or self.scheduler.running_batch
 
+        if self.forward_ct_decode == 1 and self.last_decode_stats_tic is None:
+            self.last_decode_stats_tic = batch.launch_ts or time.monotonic()
+
+        current_decode_sum_seq_lens = _decode_total_seq_lens(batch)
+        self.decode_window_num_rows += len(batch.reqs)
+        self.decode_window_sum_context_lens += current_decode_sum_seq_lens
+
         # Every-iteration work: realtime token counting + status logger
         if self.current_scheduler_metrics_enabled:
             decode_tokens = num_generated_tokens
@@ -947,9 +1089,15 @@ class SchedulerMetricsReporter:
         ):
             return
 
-        gap_latency = time.perf_counter() - self.last_decode_stats_tic
-        self.last_decode_stats_tic = time.perf_counter()
-        self.last_gen_throughput = self.num_generated_tokens / gap_latency
+        now = time.monotonic()
+        if self.last_decode_stats_tic is None:
+            self.last_decode_stats_tic = batch.launch_ts or now
+        gap_latency = now - self.last_decode_stats_tic
+        self.last_decode_stats_tic = now
+        self.last_gen_throughput = (
+            self.num_generated_tokens / gap_latency if gap_latency > 0 else 0.0
+        )
+        iter_latency_ms = gap_latency * 1000.0 / self.decode_log_interval
 
         self.num_generated_tokens = 0
         num_running_reqs = len(batch.reqs)
@@ -968,25 +1116,48 @@ class SchedulerMetricsReporter:
             else self.scheduler.forward_ct
         )
         iter_msg = f" [{batch_iter}]" if LOG_FORWARD_ITERS else ""
-        msg = f"Decode batch{iter_msg}, #running-req: {num_running_reqs}, {token_usage_msg}"
+        msg = (
+            f"Decode batch{iter_msg}, #running-req: {num_running_reqs}, "
+            f"{token_usage_msg}iter latency (ms): {iter_latency_ms:.4f}, "
+        )
 
         spec_num_steps = 0
         spec_num_draft_tokens = 0
+        window_num_verify_rows = window_num_accept_tokens = (
+            window_num_proposed_drafts
+        ) = 0
+        window_num_decode_rows = self.decode_window_num_rows
+        window_sum_context_lens = self.decode_window_sum_context_lens
         if self.scheduler.spec_algorithm.is_none():
+            spec_draft_occupancy_rate = spec_proposed_draft_length = 0
             spec_accept_length = 0
             spec_accept_rate = 0
             spec_cap_length = 0
             spec_block_accept_length = 0
         else:
-            spec_accept_length = self.spec_num_accept_tokens / self.spec_num_forward_ct
+            window_num_verify_rows = self.spec_num_forward_ct
+            window_num_accept_tokens = self.spec_num_accept_tokens
+            window_num_proposed_drafts = self.spec_proposed_drafts_ct
+            spec_accept_length = (
+                self.spec_num_accept_tokens / self.spec_num_forward_ct
+                if self.spec_num_forward_ct
+                else 0
+            )
             num_correct_drafts = self.spec_num_correct_drafts
-            if get_spec().speculative_num_draft_tokens:
-                draft_per_round = get_spec().speculative_num_draft_tokens - 1
-            else:
-                draft_per_round = get_spec().speculative_num_steps or 0
-            total_draft_tokens = self.spec_num_forward_ct * draft_per_round
             spec_accept_rate = (
-                num_correct_drafts / total_draft_tokens if total_draft_tokens > 0 else 0
+                num_correct_drafts / self.spec_proposed_drafts_ct
+                if self.spec_proposed_drafts_ct > 0
+                else 0
+            )
+            spec_draft_occupancy_rate = (
+                self.spec_proposed_drafts_ct / self.spec_nominal_drafts_ct
+                if self.spec_nominal_drafts_ct > 0
+                else 0
+            )
+            spec_proposed_draft_length = (
+                self.spec_proposed_drafts_ct / self.spec_num_forward_ct
+                if self.spec_num_forward_ct > 0
+                else 0
             )
             spec_cap_length = (
                 self.spec_num_cap_tokens / self.spec_num_forward_ct
@@ -1010,7 +1181,13 @@ class SchedulerMetricsReporter:
             self.spec_num_forward_ct = 0
             self.spec_num_block_accept_tokens = 0
             self.spec_num_cap_tokens = 0
-            msg += f"accept len: {spec_accept_length:.2f}, accept rate: {spec_accept_rate:.2f}, "
+            self.spec_nominal_drafts_ct = self.spec_proposed_drafts_ct = 0
+            msg += (
+                f"accept len: {spec_accept_length:.2f}, "
+                f"proposed draft len: {spec_proposed_draft_length:.2f}, "
+                f"accept rate: {spec_accept_rate:.2f}, "
+                f"draft occupancy: {spec_draft_occupancy_rate:.2f}, "
+            )
             if spec_cap_length > 0:
                 msg += f"cap len: {spec_cap_length:.2f}, "
             if spec_block_accept_length > 0:
@@ -1026,6 +1203,18 @@ class SchedulerMetricsReporter:
                 spec_snapshot = self._active_spec_config_snapshot()
                 spec_num_steps = spec_snapshot["num_steps"]
                 spec_num_draft_tokens = spec_snapshot["num_draft_tokens"]
+
+        self._record_decode_metrics_window(
+            elapsed_s=gap_latency,
+            num_decode_iters=self.decode_log_interval,
+            num_decode_rows=window_num_decode_rows,
+            sum_context_lens=window_sum_context_lens,
+            num_verify_rows=window_num_verify_rows,
+            num_accept_tokens=window_num_accept_tokens,
+            num_proposed_drafts=window_num_proposed_drafts,
+        )
+        self.decode_window_num_rows = 0
+        self.decode_window_sum_context_lens = 0
 
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             self._update_decode_queue_stats(self.scheduler.enable_priority_scheduling)
@@ -1089,7 +1278,7 @@ class SchedulerMetricsReporter:
             # cache_hit_rate is prefill-owned (per-report semantics); decode
             # ticks must not reset it, or the exported gauge reads 0 whenever
             # a decode report lands between prefill reports.
-            self.stats.decode_sum_seq_lens = _decode_total_seq_lens(batch)
+            self.stats.decode_sum_seq_lens = current_decode_sum_seq_lens
 
             # Memory pool usage ratios / Absolute token counts
             pool_stats.update_scheduler_stats(self.stats)
@@ -1097,6 +1286,8 @@ class SchedulerMetricsReporter:
             # Speculative decoding
             self.stats.spec_accept_length = spec_accept_length
             self.stats.spec_accept_rate = spec_accept_rate
+            self.stats.spec_draft_occupancy_rate = spec_draft_occupancy_rate
+            self.stats.spec_proposed_draft_length = spec_proposed_draft_length
             self.stats.spec_cap_length = spec_cap_length
             self.stats.spec_block_accept_length = spec_block_accept_length
             self.stats.spec_num_steps = spec_num_steps

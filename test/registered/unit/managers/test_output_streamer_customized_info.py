@@ -817,9 +817,11 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             "queue_time": 0.125,
             "spec_accept_rate": 4 / 9,
             "spec_accept_length": 7 / 3,
+            "spec_draft_occupancy_rate": 1.0,
             "spec_num_correct_drafts": 4,
             "spec_num_proposed_drafts": 9,
             "spec_verify_ct": 3,
+            "spec_proposed_draft_length": 3.0,
             "spec_cap_length": 5 / 3,
             "spec_correct_drafts_histogram": [1, 1, 1],
         }

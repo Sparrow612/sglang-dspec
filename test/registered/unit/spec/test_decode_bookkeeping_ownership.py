@@ -2,7 +2,7 @@
 
 Per-request accounting state (`decode_batch_idx` / `extend_batch_idx` iter
 clocks, the `ReqKvInfo` methods that move the `kv_committed_len` /
-`kv_allocated_len` KV watermarks, `spec_verify_ct`, and the
+`kv_allocated_len` KV watermarks, `spec_verify_ct`, `spec_num_proposed_drafts`, and the
 `maybe_evict_swa()` call) must only be advanced by the reviewed owner sites
 in _OWNER_SITES; spec-v2 draft workers must not repeat any of them (the
 scheduler-driven free function / resolve path already does).
@@ -30,6 +30,7 @@ _TRACKED_ATTRS = (
     "decode_batch_idx",
     "extend_batch_idx",
     "spec_verify_ct",
+    "spec_num_proposed_drafts",
 )
 _EVICT_METHOD = "maybe_evict_swa"
 # ReqKvInfo methods that write kv_committed_len / kv_allocated_len, counted
@@ -95,6 +96,17 @@ _OWNER_SITES = {
     ): 1,
     (*_RESOLVE, "commit_decode"): 1,
     (*_RESOLVE, "spec_verify_ct"): 1,
+    (*_RESOLVE, "spec_num_proposed_drafts"): 1,
+    (
+        "managers/scheduler_components/decoupled_spec/draft.py",
+        "DecoupledDraftManager._close_request_key",
+        "set_row_len",
+    ): 1,
+    (
+        "managers/scheduler_components/decoupled_spec/draft.py",
+        "DecoupledDraftManager._truncate_kv",
+        "truncate",
+    ): 1,
     # Mixed-chunk spec tails: the mixed prefill step commits the pending
     # bonus token, advancing the watermark by exactly that one token.
     (

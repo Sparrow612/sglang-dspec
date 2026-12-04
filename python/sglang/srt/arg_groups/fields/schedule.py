@@ -271,7 +271,7 @@ class Schedule(msgspec.Struct):
     # -------------------------------------------------------------------------
     max_mamba_cache_size: A[
         Optional[int],
-        "The maximum size of the mamba cache.",
+        Arg(help="The maximum size of the mamba cache.", resolvable=True),
     ] = None
     mamba_full_memory_ratio: A[
         Optional[float],

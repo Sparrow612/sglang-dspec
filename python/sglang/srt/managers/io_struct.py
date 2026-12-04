@@ -1947,7 +1947,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
 
     # Verify count: number of verification forward passes
     spec_verify_ct: Optional[List[int]] = None
-    # Accepted drafts
+    # Correct drafts (excludes the bonus token)
     spec_num_correct_drafts: Optional[List[int]] = None
     spec_num_block_accept_tokens: Optional[List[int]] = None
     spec_num_cap_tokens: Optional[List[int]] = None
@@ -1967,6 +1967,11 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+
+    # Drafts actually presented to the verifier (excludes the bonus token)
+    spec_num_proposed_drafts: Optional[List[int]] = None
+    # Histogram index = actual drafts presented in one verify row.
+    spec_proposed_drafts_histogram: Optional[List[List[int]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2039,7 +2044,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # Verify count: number of verification forward passes
     spec_verify_ct: Optional[List[int]] = None
-    # Accepted drafts
+    # Correct drafts (excludes the bonus token)
     spec_num_correct_drafts: Optional[List[int]] = None
     spec_num_block_accept_tokens: Optional[List[int]] = None
     spec_num_cap_tokens: Optional[List[int]] = None
@@ -2053,6 +2058,11 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+
+    # Drafts actually presented to the verifier (excludes the bonus token)
+    spec_num_proposed_drafts: Optional[List[int]] = None
+    # Histogram index = actual drafts presented in one verify row.
+    spec_proposed_drafts_histogram: Optional[List[List[int]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

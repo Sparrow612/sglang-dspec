@@ -33,8 +33,15 @@ class Disagg(msgspec.Struct):
     decoupled_spec_connect_endpoints: A[
         Optional[List[str]],
         Arg(
-            help="Peer inbound (bind) endpoints to connect to, ordered by peer "
-            "rank, for decoupled speculative decoding.",
+            help="Peer inbound endpoints ordered by contiguous rank. Use "
+            "--decoupled-spec-peer-configs for sparse ranks or routing quotas.",
+            type_parser=json_list_type,
+        ),
+    ] = None
+    decoupled_spec_peer_configs: A[
+        Optional[list[dict[str, object]]],
+        Arg(
+            help="Ranked decoupled-spec peers with endpoint and routing quota.",
             type_parser=json_list_type,
         ),
     ] = None
@@ -46,7 +53,7 @@ class Disagg(msgspec.Struct):
     decoupled_spec_role: A[
         Literal["null", "verifier", "drafter"],
         "Role in decoupled speculative decoding: 'null' disables it, 'verifier' "
-        "runs the target/verify half, 'drafter' runs the draft half.",
+        "runs the target with DECOUPLED_VERIFY, 'drafter' runs a plain decode engine.",
     ] = "null"
 
     # -------------------------------------------------------------------------

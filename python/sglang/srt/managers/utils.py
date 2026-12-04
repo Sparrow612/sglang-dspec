@@ -121,6 +121,7 @@ class GenerationBatchResult:
     ] = None
     num_correct_drafts: int = 0  # no bonus included
     num_correct_drafts_per_req_cpu: Optional[List[int]] = None
+    num_proposed_drafts_per_req_cpu: Optional[List[int]] = None
     num_block_accept_tokens: int = 0
     num_cap_tokens: int = 0
     # FDFO dLLM batching: per-request accepted block length and carried algo state.
@@ -170,6 +171,26 @@ class GenerationBatchResult:
 
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
+
+    # Decoupled verifier observability. These stay on device until the standard
+    # result-copy phase; they never add a next-launch host dependency.
+    decoupled_rebase_valid: Optional[torch.Tensor] = None
+    decoupled_selected_draft_lens: Optional[torch.Tensor] = None
+    decoupled_tail_select_debug: Optional[torch.Tensor] = None
+    decoupled_pre_output_lens: Optional[torch.Tensor] = None
+    decoupled_verify_steps: Optional[int] = None
+
+    # Decoupled drafter overlap transaction result. Decode owns its token on GPU
+    # and copies back only allocator ownership/reclaim metadata. Final prefill
+    # additionally returns one lifecycle verdict for ordinary result admission.
+    decoupled_draft_gpu_managed: bool = False
+    decoupled_draft_candidate_committed: Optional[torch.Tensor] = None
+    # Decode rows: [accepted, owned_bound_position, reclaim_cache_loc].
+    decoupled_draft_kv_outcomes: Optional[torch.Tensor] = None
+    decoupled_draft_kv_outcomes_ready: Optional[torch.cuda.Event] = None
+    # CLOSE may drain a queued multi-request result before normal result-order
+    # processing so it can release one row's KV ownership safely.
+    decoupled_draft_kv_outcomes_drained: bool = False
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
@@ -260,8 +281,17 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+        if not self.decoupled_draft_gpu_managed:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
 
+        if self.decoupled_draft_candidate_committed is not None:
+            self.decoupled_draft_candidate_committed = _async_d2h(
+                self.decoupled_draft_candidate_committed
+            )
+        if self.decoupled_draft_kv_outcomes is not None:
+            self.decoupled_draft_kv_outcomes = _async_d2h(
+                self.decoupled_draft_kv_outcomes
+            )
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)
 
@@ -270,6 +300,19 @@ class GenerationBatchResult:
 
         if self.cap_lens is not None:
             self.cap_lens = _async_d2h(self.cap_lens)
+
+        if self.decoupled_rebase_valid is not None:
+            self.decoupled_rebase_valid = _async_d2h(self.decoupled_rebase_valid)
+        if self.decoupled_selected_draft_lens is not None:
+            self.decoupled_selected_draft_lens = _async_d2h(
+                self.decoupled_selected_draft_lens
+            )
+        if self.decoupled_tail_select_debug is not None:
+            self.decoupled_tail_select_debug = _async_d2h(
+                self.decoupled_tail_select_debug
+            )
+        if self.decoupled_pre_output_lens is not None:
+            self.decoupled_pre_output_lens = _async_d2h(self.decoupled_pre_output_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
@@ -656,7 +699,7 @@ def compute_num_reserved_tokens() -> int:
     """
     spec = get_spec()
     algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
-    if not algorithm.is_eagle():
+    if not (algorithm.is_eagle() or algorithm.is_decoupled_verify()):
         return 0
     return max(
         spec.speculative_eagle_topk * spec.speculative_num_steps,

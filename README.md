@@ -1,5 +1,12 @@
 # SGLang: Fast inference for LLMs and multimodal models
 
+## SpecActor decoupled speculative decoding
+
+This fork includes the SpecActor drafter and verifier in the SGLang runtime.
+Install from the repository root with `pip install -e ./python` in a compatible CUDA environment.
+The single-node example runs one drafter and one verifier on two GPUs.
+[Two-GPU quickstart and Ray examples](examples/runtime/engine/decoupled_speculation/README.md) · [Original PR](https://github.com/sgl-project/sglang/pull/22520)
+
 <p align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
 </p>

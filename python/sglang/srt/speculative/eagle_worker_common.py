@@ -43,6 +43,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
@@ -432,6 +433,63 @@ def prepare_for_draft(
     return forward_batch, can_run_decode_cuda_graph, iteration_ids
 
 
+def build_trivial_verify_input(
+    batch: ScheduleBatch, *, target_worker: TpModelWorker, topk: int, device: str
+) -> EagleVerifyInput:
+    """Build a 1-node EagleVerifyInput rooted at the previous bonus token.
+
+    Used when ``speculative_num_steps == 0`` to skip drafting while still
+    routing through the existing TARGET_VERIFY graph captured at
+    ``draft_token_num=1``: the kernel always accepts the root and samples
+    one new bonus token from target logits -- functionally a plain decode.
+    """
+    if batch.forward_mode.is_idle():
+        return EagleVerifyInput.create_idle_input(
+            topk=topk, spec_steps=0, num_verify_tokens=1, device=device
+        )
+
+    draft_input: EagleDraftInput = batch.spec_info
+    bs = batch.seq_lens.shape[0]
+
+    retrieve_index = torch.arange(bs, dtype=torch.long, device=device).unsqueeze(1)
+    retrieve_next_token = torch.full((bs, 1), -1, dtype=torch.long, device=device)
+    retrieve_next_sibling = torch.full((bs, 1), -1, dtype=torch.long, device=device)
+
+    attn_backend = target_worker.model_runner.attn_backend
+    verify_mask = attn_backend.verify_mask
+    # Every position in a 1-node tree is visible, so an all-True fill is
+    # correct under either layout.
+    if verify_mask is not None and verify_mask.fits(bs):
+        custom_mask = verify_mask.buffer
+        custom_mask.fill_(True)
+    else:
+        if batch.seq_lens_sum is not None:
+            seq_lens_sum = batch.seq_lens_sum
+        elif batch.seq_lens_cpu is not None:
+            seq_lens_sum = int(batch.seq_lens_cpu.sum())
+        else:
+            seq_lens_sum = bs * target_worker.model_runner.req_to_token_pool.row_width
+        custom_mask = torch.ones(seq_lens_sum + bs, dtype=torch.bool, device=device)
+
+    positions = batch.seq_lens.to(torch.int64)
+
+    return EagleVerifyInput(
+        draft_token=draft_input.bonus_tokens,
+        custom_mask=custom_mask,
+        positions=positions,
+        retrieve_index=retrieve_index,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        retrieve_cum_len=None,
+        spec_steps=0,
+        topk=topk,
+        draft_token_num=1,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        seq_lens_sum=None,
+        seq_lens_cpu=None,
+    )
+
+
 def build_eagle_verify_input(
     batch: ScheduleBatch,
     draft_input: EagleDraftInput,
@@ -459,6 +517,11 @@ def build_eagle_verify_input(
             num_steps,
             num_draft_tokens,
             device,
+        )
+
+    if num_steps == 0:
+        return build_trivial_verify_input(
+            batch, target_worker=target_worker, topk=topk, device=device
         )
 
     # Write straight into the backend's buffer when it owns one and this batch
@@ -758,12 +821,13 @@ def run_eagle_verify(
     # eagle_prepare_for_verify marked the batch in exactly that case; the
     # non-cuda-graph path stays unmarked and gets forward_extend's init
     # (post-pad).
-    forward_batch_output = target_worker.forward_batch_generation(
-        batch=None,
-        forward_batch=verify_forward_batch,
-        is_verify=True,
-        pp_proxy_tensors=pp_proxy_tensors,
-    )
+    with operations_nvtx_range("sglang.speculative.target_verify_forward"):
+        forward_batch_output = target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
     logits_output = forward_batch_output.logits_output
 
     kvcache = token_to_kv_pool_allocator.get_kvcache()
@@ -821,19 +885,20 @@ def run_eagle_verify(
             prepared_draft_extend_inputs=extend,
         )
 
-    accept = accept_draft_tree(
-        batch,
-        logits,
-        sampling_info,
-        watermark=verify.watermark is not None,
-        verify_input=verify_input,
-        logits_output=logits_output,
-        speculative_runtime_hooks=speculative_runtime_hooks,
-        post_verify_graphs=post_verify_graphs,
-        uno_target_max_top_k=uno_target_max_top_k,
-        simulated_acc_len_rng=simulated_acc_len_rng,
-        sparse_bonus_argmax=sparse_bonus_argmax,
-    )
+    with operations_nvtx_range("sglang.speculative.eagle_sample"):
+        accept = accept_draft_tree(
+            batch,
+            logits,
+            sampling_info,
+            watermark=verify.watermark is not None,
+            verify_input=verify_input,
+            logits_output=logits_output,
+            speculative_runtime_hooks=speculative_runtime_hooks,
+            post_verify_graphs=post_verify_graphs,
+            uno_target_max_top_k=uno_target_max_top_k,
+            simulated_acc_len_rng=simulated_acc_len_rng,
+            sparse_bonus_argmax=sparse_bonus_argmax,
+        )
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,
@@ -878,14 +943,15 @@ def run_eagle_verify(
         )
 
     # Update mamba state for hybrid GDN models after verification
-    commit_mamba_states_after_verify(
-        target_worker,
-        batch,
-        accept_lens,
-        accept_index,
-        num_draft_tokens,
-        prepared_step_indices=prepared_commit_steps,
-    )
+    with operations_nvtx_range("sglang.speculative.mamba_commit_after_verify"):
+        commit_mamba_states_after_verify(
+            target_worker,
+            batch,
+            accept_lens,
+            accept_index,
+            num_draft_tokens,
+            prepared_step_indices=prepared_commit_steps,
+        )
 
     if not fused_commit_outputs and not batch.forward_mode.is_idle():
         accept_tokens = predict[accept_index]

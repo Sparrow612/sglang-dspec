@@ -1986,6 +1986,17 @@ class Envs:
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+    # Select the native C++ transport/tail implementation for decoupled spec.
+    SGLANG_DECOUPLED_SPEC_USE_CPP_PYBIND = EnvBool(False)
+    # If disabled, GPU selection waits for every live row's requested draft tail.
+    SGLANG_DECOUPLED_SPEC_ALLOW_PARTIAL = EnvBool(True)
+    # Optional absolute libzmq path used by the JIT-loaded native transport.
+    SGLANG_DECOUPLED_SPEC_ZMQ_LIB = EnvStr(None)
+    # Complete scheduler-cycle cost profile consumed by the decoupled verifier.
+    SGLANG_DECOUPLED_VERIFY_THROUGHPUT_PROFILE_PATH = EnvStr(None)
+    # Internal job description used only by the offline profiler. Production
+    # serving must consume the complete profile above instead of setting this.
+    SGLANG_DECOUPLED_VERIFY_OFFLINE_PROFILE_SPEC_PATH = EnvStr(None)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at

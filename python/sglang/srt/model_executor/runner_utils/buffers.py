@@ -119,6 +119,8 @@ class DecodeInputBuffers(ForwardInputBuffers):
     next_token_logits_buffer: torch.Tensor
     # Packed aux hidden-state output shared by every captured graph size.
     aux_hidden_states: Optional[torch.Tensor]
+    mamba_cache_src_indices: Optional[torch.Tensor]
+    mamba_cache_dst_indices: Optional[torch.Tensor]
     mamba_track_indices: Optional[torch.Tensor]
     mamba_track_mask: Optional[torch.Tensor]
     global_num_tokens_gpu: torch.Tensor
@@ -148,6 +150,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
         num_tokens_per_req: int,
         cache_loc_dtype: torch.dtype,
         enable_mamba_track: bool,
+        enable_mamba_cache_routing: bool,
         ne_token_table: Optional[torch.Tensor] = None,
         hc_hidden_size: Optional[int] = None,
         pp_proxy_topk_size: Optional[int] = None,
@@ -172,6 +175,16 @@ class DecodeInputBuffers(ForwardInputBuffers):
             custom_mask = torch.ones(
                 (max_bs * seq_len_fill_value + max_num_token) * num_tokens_per_req,
                 dtype=torch.bool,
+            )
+            mamba_cache_src_indices = (
+                torch.full((max_bs,), -1, dtype=torch.int64)
+                if enable_mamba_cache_routing
+                else None
+            )
+            mamba_cache_dst_indices = (
+                torch.full((max_bs,), -1, dtype=torch.int64)
+                if enable_mamba_cache_routing
+                else None
             )
             mamba_track_indices = (
                 torch.zeros((max_bs,), dtype=torch.int64)
@@ -260,6 +273,8 @@ class DecodeInputBuffers(ForwardInputBuffers):
             custom_mask=custom_mask,
             next_token_logits_buffer=next_token_logits_buffer,
             aux_hidden_states=aux_hidden_states,
+            mamba_cache_src_indices=mamba_cache_src_indices,
+            mamba_cache_dst_indices=mamba_cache_dst_indices,
             mamba_track_indices=mamba_track_indices,
             mamba_track_mask=mamba_track_mask,
             encoder_lens=encoder_lens,

@@ -119,11 +119,22 @@ def _make_req(terminate_after: int) -> Req:
     return req
 
 
-def _make_result(num_draft_tokens, accept_lens, flat_tokens):
+def _make_result(
+    num_draft_tokens,
+    accept_lens,
+    flat_tokens,
+    *,
+    decoupled_selected_draft_lens=None,
+):
     return GenerationBatchResult(
         next_token_ids=torch.tensor(flat_tokens, dtype=torch.long),
         accept_lens=torch.tensor(accept_lens, dtype=torch.long),
         speculative_num_draft_tokens=num_draft_tokens,
+        decoupled_selected_draft_lens=(
+            None
+            if decoupled_selected_draft_lens is None
+            else torch.tensor(decoupled_selected_draft_lens)
+        ),
     )
 
 
@@ -181,6 +192,64 @@ def _commit_disagg_handoff(
 
 
 class TestSpecV2GrammarTruncation(CustomTestCase):
+    def test_decoupled_resolve_counts_only_selected_drafts(self):
+        req = _make_req(terminate_after=99)
+        proc = _make_processor()
+        result = _make_result(
+            4,
+            [2],
+            [301, 302, 0, 0],
+            decoupled_selected_draft_lens=[2],
+        )
+
+        _decode_output_ids(proc, result, _FakeBatch([req]))
+
+        self.assertEqual(result.num_proposed_drafts_per_req_cpu, [2])
+        self.assertEqual(req.spec_num_proposed_drafts, 2)
+        self.assertEqual(req.spec_num_correct_drafts, 1)
+        self.assertEqual(req.spec_proposed_drafts_histogram, [0, 0, 1])
+
+    def test_other_spec_resolve_uses_fixed_k_proposals(self):
+        req = _make_req(terminate_after=99)
+        proc = _make_processor()
+        result = _make_result(4, [2], [401, 402, 0, 0])
+
+        _decode_output_ids(proc, result, _FakeBatch([req]))
+
+        self.assertEqual(result.num_proposed_drafts_per_req_cpu, [3])
+        self.assertEqual(req.spec_num_proposed_drafts, 3)
+
+    def test_decoupled_position_counts_accumulate_across_rounds(self):
+        req = _make_req(terminate_after=99)
+        proc = _make_processor()
+
+        _decode_output_ids(
+            proc,
+            _make_result(
+                4,
+                [3],
+                [501, 502, 503, 0],
+                decoupled_selected_draft_lens=[3],
+            ),
+            _FakeBatch([req]),
+        )
+        _decode_output_ids(
+            proc,
+            _make_result(
+                4,
+                [1],
+                [601, 0, 0, 0],
+                decoupled_selected_draft_lens=[1],
+            ),
+            _FakeBatch([req]),
+        )
+
+        self.assertEqual(req.spec_num_proposed_drafts, 4)
+        self.assertEqual(req.spec_num_correct_drafts, 2)
+        self.assertEqual(req.spec_proposed_drafts_histogram, [0, 1, 0, 1])
+
+
+class TestReasoningTokenAccounting(CustomTestCase):
     def test_grammar_commit_does_not_relabel_forward_recorded_kv(self) -> None:
         """Grammar commitment leaves forward-recorded provenance unchanged."""
         pool = SimpleNamespace(req_to_token=torch.tensor([[1, 2, 3, 7, 5, 6]]))

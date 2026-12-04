@@ -224,6 +224,16 @@ class SchedulerOutputStreamer:
                 num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 completion_tokens=completion_tokens,
                 verify_ct=req.spec_verify_ct,
+                num_proposed_drafts=(
+                    req.spec_num_proposed_drafts
+                    if self.spec_algorithm.is_decoupled_verify()
+                    else None
+                ),
+                proposed_drafts_histogram=(
+                    req.spec_proposed_drafts_histogram
+                    if self.spec_algorithm.is_decoupled_verify()
+                    else None
+                ),
                 num_correct_drafts=req.spec_num_correct_drafts,
                 num_cap_tokens=req.spec_num_cap_tokens,
                 num_block_accept_tokens=req.spec_num_block_accept_tokens,
@@ -489,7 +499,9 @@ class _GenerationStreamAccumulator:
     audio_tokens: Optional[list] = None
     video_tokens: Optional[list] = None
     spec_verify_ct: list = field(default_factory=list)
+    spec_num_proposed_drafts: list = field(default_factory=list)
     spec_num_correct_drafts: list = field(default_factory=list)
+    spec_proposed_drafts_histogram: list = field(default_factory=list)
     spec_num_block_accept_tokens: list = field(default_factory=list)
     spec_num_cap_tokens: list = field(default_factory=list)
     spec_correct_drafts_histogram: list = field(default_factory=list)
@@ -580,6 +592,12 @@ class _GenerationStreamAccumulator:
         return req.is_beam_leader and req.finished()
 
     def accept(self, *, req: Req) -> None:
+        # Drafter mirrors are scheduler-internal requests with no
+        # TokenizerManager state. Their tokens leave through the decoupled data
+        # plane, so do not build or send generic HTTP/detokenizer output.
+        if getattr(req, "decoupled_draft_generation", None) is not None:
+            return
+
         if req.beam_group is not None and not self._beam_admits(req=req):
             return
         if req.finished():
@@ -722,6 +740,11 @@ class _GenerationStreamAccumulator:
         if not self.spec_algorithm.is_none():
             self.spec_verify_ct.append(req.spec_verify_ct)
             self.spec_num_correct_drafts.append(req.spec_num_correct_drafts)
+            if self.spec_algorithm.is_decoupled_verify():
+                self.spec_num_proposed_drafts.append(req.spec_num_proposed_drafts)
+                self.spec_proposed_drafts_histogram.append(
+                    req.spec_proposed_drafts_histogram
+                )
             self.spec_num_block_accept_tokens.append(req.spec_num_block_accept_tokens)
             self.spec_num_cap_tokens.append(req.spec_num_cap_tokens)
             self.spec_correct_drafts_histogram.append(req.spec_correct_drafts_histogram)
@@ -907,7 +930,9 @@ class _GenerationStreamAccumulator:
                 else None
             ),
             spec_verify_ct=self.spec_verify_ct,
+            spec_num_proposed_drafts=self.spec_num_proposed_drafts,
             spec_num_correct_drafts=self.spec_num_correct_drafts,
+            spec_proposed_drafts_histogram=self.spec_proposed_drafts_histogram,
             spec_num_block_accept_tokens=self.spec_num_block_accept_tokens,
             spec_num_cap_tokens=self.spec_num_cap_tokens,
             spec_correct_drafts_histogram=self.spec_correct_drafts_histogram,

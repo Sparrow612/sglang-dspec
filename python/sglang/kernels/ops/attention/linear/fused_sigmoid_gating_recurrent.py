@@ -214,6 +214,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     o,
     h0_source,
     h0_indices,
+    final_state_indices,
     stride_h0_source,
     cu_seqlens,
     # Parameters for target_verify support (unused for decode)
@@ -639,7 +640,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     # Store final state back to h0_source with bounds checking
     if not DISABLE_STATE_UPDATE:
         if USE_INITIAL_STATE:
-            idx = tl.load(h0_indices + i_n).to(tl.int64)
+            idx = tl.load(final_state_indices + i_n).to(tl.int64)
             if idx >= 0:
                 p_h0 = (
                     h0_source
@@ -696,6 +697,7 @@ def fused_sigmoid_gating_delta_rule_update(
     u_states_buffer: Optional[torch.Tensor] = None,
     k_states_buffer: Optional[torch.Tensor] = None,
     g_states_buffer: Optional[torch.Tensor] = None,
+    final_state_indices: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -841,6 +843,9 @@ def fused_sigmoid_gating_delta_rule_update(
         o=o,
         h0_source=initial_state_source,
         h0_indices=initial_state_indices,
+        final_state_indices=initial_state_indices
+        if final_state_indices is None
+        else final_state_indices,
         # Envelope-strided state pools (page-major / unified memory) have a
         # per-slot pitch != HV*K*V; contiguous pools pass exactly HV*K*V.
         stride_h0_source=(

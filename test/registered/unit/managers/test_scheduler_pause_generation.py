@@ -154,6 +154,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.uocr_runtime = None
         scheduler.server_args = MagicMock()
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.decoupled_spec_manager = None
         # pause_generation zeros gen_throughput and flushes KV events.
         scheduler.metrics_reporter = MagicMock()
         scheduler.metrics_reporter.current_scheduler_metrics_enabled = False
@@ -657,6 +658,32 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         self.assertEqual(event_log, ["drain", "requeue-released"])
         self.assertEqual(len(scheduler.result_queue), 0)
+
+    def test_retract_requeues_requests_added_by_decoupled_manager_hook(self):
+        scheduler = self._new_scheduler()
+        running_req = self._make_req("running")
+        sleeping_req = self._make_req("sleeping")
+        scheduler.running_batch = self._make_batch(
+            scheduler, reqs=[running_req], with_tensors=True
+        )
+        scheduler.decoupled_spec_manager = MagicMock()
+        scheduler.decoupled_spec_manager.prepare_pause_retract.return_value = [
+            running_req,
+            sleeping_req,
+        ]
+        requeue_log = self._spy_requeue(scheduler)
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        scheduler.decoupled_spec_manager.prepare_pause_retract.assert_called_once_with(
+            [running_req]
+        )
+        self.assertEqual(
+            [entry["req"] for entry in requeue_log], [running_req, sleeping_req]
+        )
+        self.assertTrue(all(entry["is_retracted"] for entry in requeue_log))
+        self.assertEqual(running_req.retraction_count, 1)
+        self.assertEqual(sleeping_req.retraction_count, 1)
 
     def test_retract_disagg_prefill_keeps_live_chunked_req(self):
         """disagg-PREFILL retract must leave a live mid-chunk chunked_req untouched."""

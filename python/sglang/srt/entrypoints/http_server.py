@@ -3223,6 +3223,12 @@ def _setup_and_run_http_server(
                     lambda: setattr(server, "should_exit", True)
                 )
                 server.run(sockets=_reserved_sockets(server.config, reserved_socket))
+            if (
+                not get_serving().enable_http2
+                and reserved_socket is not None
+                and not server.started
+            ):
+                raise RuntimeError("Uvicorn failed to start on the HTTP socket.")
         else:
             # Multiple tokenizer and http processes.
             # Child processes re-import the app, so no stop hook here.
@@ -3315,6 +3321,7 @@ def launch_server(
     run_detokenizer_process_func: Callable = run_detokenizer_process,
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
+    http_socket: Optional[socket.socket] = None,
 ):
     """
     Launch SRT (SGLang Runtime) Server.
@@ -3331,7 +3338,17 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
-    reserved_socket = _reserve_http_socket(server_args)
+    if http_socket is not None:
+        if envs.SGLANG_RUST_SERVER.get():
+            raise ValueError("A pre-bound HTTP socket is unsupported in Rust mode.")
+        if server_args.tokenizer_worker_num != 1 or server_args.enable_http2:
+            raise ValueError(
+                "A pre-bound HTTP socket requires one tokenizer worker and "
+                "the Python HTTP/1 server."
+            )
+    reserved_socket = (
+        http_socket if http_socket is not None else _reserve_http_socket(server_args)
+    )
     try:
         # Launch subprocesses
         (

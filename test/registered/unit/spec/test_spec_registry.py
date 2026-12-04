@@ -10,8 +10,12 @@ import torch
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_context
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import (
+    SpeculativeAlgorithm,
+    create_dummy_verify_input,
+)
 from sglang.srt.speculative.spec_registry import (
     _REGISTRY,
     CustomSpecAlgo,
@@ -87,6 +91,9 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
             return MagicMock
 
         self.algo = SpeculativeAlgorithm.from_string("MY_FOO")
+
+    def test_custom_algorithm_is_not_decoupled_verify(self):
+        self.assertFalse(self.algo.is_decoupled_verify())
 
     def test_create_worker_raises_on_overlap_mismatch(self):
         server_args = MagicMock()
@@ -232,6 +239,62 @@ class TestPluginAlgoRelay(_RegistryIsolated):
         # A plugin algorithm does not relay top-k unless its class says so.
         self.assertFalse(future_map.need_topk)
         self.assertFalse(algo.carries_draft_hidden_states())
+
+
+class TestDecoupledVerifyBuiltin(CustomTestCase):
+    def test_verify_only_capabilities(self):
+        algo = SpeculativeAlgorithm.DECOUPLED_VERIFY
+
+        self.assertIs(SpeculativeAlgorithm.from_string("DECOUPLED_VERIFY"), algo)
+        self.assertTrue(algo.is_decoupled_verify())
+        self.assertFalse(algo.has_draft_model())
+        self.assertTrue(algo.is_speculative())
+        self.assertFalse(algo.has_draft_kv())
+        self.assertFalse(algo.carries_draft_hidden_states())
+        self.assertFalse(algo.need_topk())
+
+    def test_create_worker_uses_decoupled_verify_worker(self):
+        from sglang.srt.speculative.decoupled_verify_worker import (
+            DecoupledVerifyWorker,
+        )
+
+        self.assertIs(
+            SpeculativeAlgorithm.DECOUPLED_VERIFY.create_worker(SimpleNamespace()),
+            DecoupledVerifyWorker,
+        )
+
+    def test_dummy_verify_input_reuses_linear_eagle_layout(self):
+        from sglang.srt.speculative.eagle_info import EagleVerifyInput
+
+        with get_context().override_server_args(
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        ):
+            spec_info = create_dummy_verify_input(
+                SpeculativeAlgorithm.DECOUPLED_VERIFY,
+                custom_mask=torch.empty((0,), dtype=torch.bool),
+                num_tokens_per_req=4,
+                is_draft_worker=False,
+            )
+
+        self.assertIsInstance(spec_info, EagleVerifyInput)
+        self.assertEqual(spec_info.spec_steps, 3)
+        self.assertEqual(spec_info.topk, 1)
+        self.assertEqual(spec_info.draft_token_num, 4)
+        self.assertEqual(spec_info.capture_hidden_mode, CaptureHiddenMode.NULL)
+
+    def test_dummy_verify_input_rejects_draft_worker(self):
+        with (
+            get_context().override_server_args(),
+            self.assertRaisesRegex(RuntimeError, "should not happen"),
+        ):
+            create_dummy_verify_input(
+                SpeculativeAlgorithm.DECOUPLED_VERIFY,
+                custom_mask=torch.empty((0,), dtype=torch.bool),
+                num_tokens_per_req=4,
+                is_draft_worker=True,
+            )
 
 
 if __name__ == "__main__":
