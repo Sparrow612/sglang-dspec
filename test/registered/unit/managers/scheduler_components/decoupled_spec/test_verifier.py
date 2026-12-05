@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -431,6 +432,33 @@ class TestDecoupledVerifyManager(CustomTestCase):
         self.assertEqual(reset.num_seqlock_retry_rows, 0)
         self.assertEqual(reset.num_seqlock_retries, 0)
         self.assertEqual(reset.max_seqlock_retries, 0)
+
+    def test_unconfirmed_suffix_sends_individually_replayable_commits(self):
+        reqs = [
+            _Req("fresh", output_tokens=(30,), req_pool_idx=1),
+            _Req("unconfirmed", output_tokens=(30,), req_pool_idx=2),
+        ]
+        self.manager.prepare_batch(_batch(reqs, ForwardMode.EXTEND))
+        batch = _batch(reqs, ForwardMode.DECODE)
+        self.manager.prepare_batch(batch)
+        result = SimpleNamespace(
+            decoupled_rebase_valid=torch.tensor([1, 0]),
+            num_proposed_drafts_per_req_cpu=[2, 2],
+        )
+        self.manager.before_process_batch_result(batch, result)
+        for req in reqs:
+            req.output_ids.extend([91, 92])
+        with envs.SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX.override(True):
+            self.manager.after_process_batch_result(batch, result)
+        commits = self.data_plane.submit_control_batch.call_args.args[
+            0
+        ].verify_commit_messages
+        self.assertEqual(
+            [(msg.pre_verify_committed_len, msg.committed_tokens) for msg in commits],
+            [(1, [91, 92]), (1, [91]), (2, [92])],
+        )
+        self.assertNotEqual(commits[0].request_id, commits[1].request_id)
+        self.assertEqual(commits[1].request_id, commits[2].request_id)
 
     def test_tail_debug_is_read_only_after_result_processor_barrier(self):
         class DeferredDebugRows:

@@ -80,7 +80,7 @@ class StateStorage:
             view=self.pool,
             indices=self.layer_map,
         )
-        if self.short_conv_pool.enabled:
+        if self.short_conv_pool is not None and self.short_conv_pool.enabled:
             router.bind_part(
                 sub_pool=self.sub_pool,
                 part=SHORT_CONV_PART,
@@ -90,7 +90,7 @@ class StateStorage:
                     layer_id: layer_id for layer_id in self.short_conv_pool.layer_map
                 },
             )
-        if self.ngram_pool.enabled:
+        if self.ngram_pool is not None and self.ngram_pool.enabled:
             router.bind_part(
                 sub_pool=self.sub_pool,
                 part=NGRAM_PART,

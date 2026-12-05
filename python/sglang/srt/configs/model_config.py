@@ -1394,14 +1394,14 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Qwen3MoeForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
-        if is_draft_model and self.hf_config.architectures[0] in [
-            "Qwen3_5ForConditionalGeneration",
-            "Qwen3_5MoeForConditionalGeneration",
-            "Qwen3_5ForCausalLM",
-            "Qwen3_5MoeForCausalLM",
-            "InternS2PreviewForConditionalGeneration",
-            "InternS2MobiusForConditionalGeneration",
-        ]:
+        if is_draft_model and (
+            (is_qwen3_5(self.hf_config) and self.speculative_algorithm != "STANDALONE")
+            or self.hf_config.architectures[0]
+            in (
+                "InternS2PreviewForConditionalGeneration",
+                "InternS2MobiusForConditionalGeneration",
+            )
+        ):
             if (
                 self.hf_config.architectures[0]
                 == "InternS2MobiusForConditionalGeneration"

@@ -395,5 +395,76 @@ def test_verify_scratch_pitch_uses_allocated_steps():
     assert torch.isnan(buffer[:N, T:]).all()
 
 
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("lossless", [False, True])
+def test_rectangular_verify_prefix_replay(lossless):
+    from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+
+    rows, width, kv_heads, value_heads, dim = 4, 4, 2, 4, 128
+    A_log, dt_bias, a, b, q, k, v, state, ids, indptr = _make_tensors(
+        rows, width, kv_heads, value_heads, dim, dim
+    )
+    # Fixed-stride snapshots can have a larger pitch than the current gear.
+    shape = (rows, width + 2, value_heads)
+    if lossless:
+        shapes = {
+            "u_states_buffer": (*shape, dim),
+            "k_states_buffer": (*shape, dim),
+            "g_states_buffer": shape,
+        }
+    else:
+        shapes = {"intermediate_states_buffer": (*shape, dim, dim)}
+    scratch = {
+        name: torch.empty(size, device=q.device) for name, size in shapes.items()
+    }
+    reference = {name: torch.empty_like(buf) for name, buf in scratch.items()}
+    kernel = TritonGDNKernel()
+
+    def verify(buffers, mask):
+        args = {"intermediate_states_buffer": None, **buffers}
+        return kernel.target_verify(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            ssm_states=state,
+            cache_indices=ids,
+            query_start_loc=indptr,
+            intermediate_state_indices=ids,
+            cache_steps=width,
+            retrieve_parent_token=None,
+            verify_token_mask=mask,
+            **args,
+        ).view(rows, width, value_heads, dim)
+
+    ref = verify(reference, None)
+    live_mask = torch.ones((rows, width), device=q.device, dtype=torch.bool)
+    verify(scratch, live_mask.view(-1))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = verify(scratch, live_mask.view(-1))
+
+    for lengths in ([4, 1, 2, 0], [0, 3, 1, 4]):
+        lengths = torch.tensor(lengths, device=q.device)
+        live_mask.copy_(torch.arange(width, device=q.device) < lengths[:, None])
+        for buf in scratch.values():
+            buf.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(result[live_mask], ref[live_mask], rtol=0, atol=0)
+        assert torch.count_nonzero(result[~live_mask]) == 0
+        for name, buf in scratch.items():
+            torch.testing.assert_close(
+                buf[:, :width][live_mask],
+                reference[name][:, :width][live_mask],
+                rtol=0,
+                atol=0,
+            )
+            assert buf[:, :width][~live_mask].isnan().all()
+            assert buf[:, width:].isnan().all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

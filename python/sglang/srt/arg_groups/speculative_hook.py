@@ -1214,6 +1214,15 @@ def _load_draft_hf_config(cfg):
     )
 
 
+def uses_standalone_qwen35_draft(server_args: ServerArgs) -> bool:
+    from sglang.srt.configs.model_config import is_qwen3_5
+
+    cfg = resolving_view(server_args)
+    return cfg.speculative_algorithm == "STANDALONE" and is_qwen3_5(
+        _load_draft_hf_config(cfg)
+    )
+
+
 def _keep_mla_draft_off_trtllm_mha(
     draft_backend: Optional[str], *, is_mla: bool
 ) -> Optional[str]:

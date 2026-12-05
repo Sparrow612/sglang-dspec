@@ -1462,6 +1462,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "is set; the encoder is not loaded. Restart without the flag."
             )
 
+        if get_spec().speculative_algorithm == "STANDALONE" and (
+            contains_mm_input
+            or getattr(obj, "need_wait_for_mm_inputs", False)
+            or getattr(obj, "positional_embed_overrides", None) is not None
+        ):
+            from sglang.srt.arg_groups.speculative_hook import (
+                uses_standalone_qwen35_draft,
+            )
+
+            if uses_standalone_qwen35_draft(self.server_args):
+                raise ValueError(
+                    "Standalone Qwen3.5 GDN drafting requires text token inputs."
+                )
+
         # Reject audio early when audio_config is explicitly None (audio
         # tower disabled, e.g. gemma-4-31B-it); otherwise the audio items
         # reach the scheduler and get_audio_feature() kills it. Models that

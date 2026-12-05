@@ -355,6 +355,23 @@ class TestDecoupledDraftManager(CustomTestCase):
         self.assertFalse(batch.batch_is_full)
         self.assertIsNone(batch.out_cache_loc)
 
+    def test_prefill_clears_only_the_recycled_ring_slots_starting_a_prompt(self):
+        fresh, _ = self._install_request(request_id="fresh", output_tokens=[])
+        chunk, _ = self._install_request(request_id="chunk", output_tokens=[])
+        self.manager.checkpoints = MagicMock()
+        self.manager.checkpoints.prepare_prefill_route.side_effect = [21, 22]
+        self.manager._routing_indices = torch.empty((2, 2), dtype=torch.int64)
+        self.manager._routing_cpu = torch.empty_like(self.manager._routing_indices)
+        self.manager._routing_cpu_array = self.manager._routing_cpu.numpy()
+        batch = _DraftBatch([fresh, chunk], forward_mode=ForwardMode.EXTEND)
+        batch.prefix_lens = [0, 2]
+        batch.mamba_clear_indices = torch.tensor([9])
+
+        self.manager.prepare_batch(batch)
+
+        self.assertEqual(batch.mamba_cache_dst_indices.tolist(), [21, 22])
+        self.assertEqual(batch.mamba_clear_indices.tolist(), [9, 21])
+
     def test_decode_routing_prunes_consumed_committed_state_before_ring_wrap(self):
         req, state = self._install_request(
             output_tokens=range(7),

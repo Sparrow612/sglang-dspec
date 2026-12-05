@@ -60,6 +60,7 @@ GPU_DRAFT_TAIL_SELECT_REASON_NAMES = (
     "version_changed",
     "logical_cursor_mismatch",
     "pending_prefix",
+    "unconfirmed_suffix",
 )
 GPU_DRAFT_TAIL_UPDATE_ERROR_NAMES = (
     "none",
@@ -332,6 +333,19 @@ class CppGpuDraftTailBuffer:
                 dtype=torch.int64,
                 device=device,
             )
+            self.unconfirmed_suffix = None
+            if (
+                envs.SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX.get()
+                and self.allow_partial
+                and not self.drafter_authoritative
+                and not self.mock_profile
+            ):
+                self.unconfirmed_suffix = torch.full(
+                    (self.num_seats, self.tail_capacity + 3),
+                    -1,
+                    dtype=torch.int64,
+                    device=device,
+                )
             self.last_op_seqs = torch.zeros_like(self.versions)
             self.error_codes = torch.zeros_like(self.versions)
             self.error_op_seqs = torch.zeros_like(self.versions)
@@ -546,6 +560,7 @@ class CppGpuDraftTailBuffer:
             accept_token_stride,
             batch_size,
             int(current_stream.cuda_stream),
+            0 if self.unconfirmed_suffix is None else self.unconfirmed_suffix.data_ptr(),
         )
 
     def select_snapshot(
@@ -559,6 +574,7 @@ class CppGpuDraftTailBuffer:
         out_cursor: torch.Tensor | None = None,
         debug_out: torch.Tensor | None = None,
         required_tail_len: int | None = None,
+        allow_unconfirmed_suffix: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select tails; strict mode waits on GPU for the requested live-row length."""
 
@@ -653,6 +669,9 @@ class CppGpuDraftTailBuffer:
                 int(current_stream.cuda_stream),
                 self.allow_partial,
                 required_tail_len,
+                self.unconfirmed_suffix.data_ptr()
+                if allow_unconfirmed_suffix and self.unconfirmed_suffix is not None
+                else 0,
             )
         return out, out_cursor
 

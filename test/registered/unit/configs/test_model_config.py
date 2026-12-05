@@ -199,6 +199,23 @@ class TestExternalModelConfig(CustomTestCase):
         self.assertTrue(external.is_multimodal_breakable_cuda_graph_supported)
 
 
+class TestQwen35DraftConfig(CustomTestCase):
+    def test_external_draft_keeps_its_full_model_architecture(self):
+        architecture = "Qwen3_5ForConditionalGeneration"
+        for algorithm, expected in (
+            ("EAGLE", "Qwen3_5ForCausalLMMTP"),
+            ("STANDALONE", architecture),
+        ):
+            with self.subTest(algorithm=algorithm), TemporaryDirectory() as checkpoint:
+                Qwen3_5Config(architectures=[architecture]).save_pretrained(checkpoint)
+                config = ModelConfig(
+                    model_path=checkpoint,
+                    is_draft_model=True,
+                    speculative_algorithm=algorithm,
+                )
+                self.assertEqual(config.hf_config.architectures, [expected])
+
+
 class TestDecisionCheckpointConfig(CustomTestCase):
     def _checkpoint(self, directory, **decision):
         Qwen3_5Config(architectures=["Qwen3_5Model"]).save_pretrained(directory)

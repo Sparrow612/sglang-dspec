@@ -557,6 +557,7 @@ def eagle_prepare_for_verify(
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=False,
         spec_mrope_positions=verify_input.prepared_mrope_positions,
+        spec_verify_token_mask=verify_input.spec_verify_token_mask,
         iteration_ids=verify_input.iteration_ids,
     )
 

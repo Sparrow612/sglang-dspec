@@ -398,6 +398,10 @@ class DecoupledVerifyManager:
         gpu_pre_output_lens = (
             None if result_pre_output_lens is None else result_pre_output_lens.tolist()
         )
+        fresh_rows = None
+        if envs.SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX.get() and self.is_entry_rank:
+            if result.decoupled_rebase_valid is not None:
+                fresh_rows = result.decoupled_rebase_valid.tolist()
         host_pre_output_lens = batch.decoupled_pre_output_lens
         mirror_request_ids = batch.decoupled_result_mirror_ids
         control_batches: dict[int, DraftControlBatch] = {}
@@ -448,17 +452,27 @@ class DecoupledVerifyManager:
                 dst_drafter_rank,
                 DraftControlBatch(dst_drafter_rank=dst_drafter_rank),
             )
-            control_batch.verify_commit_messages.append(
-                VerifyCommit(
-                    request_id=mirror_request_id,
-                    src_verifier_rank=self.src_verifier_rank,
-                    dst_drafter_rank=dst_drafter_rank,
-                    pre_verify_committed_len=pre_output_len,
-                    committed_tokens=[
-                        int(token) for token in req.output_ids[pre_output_len:]
-                    ],
-                )
+            tokens = [int(token) for token in req.output_ids[pre_output_len:]]
+            # A reused suffix can disagree with the live drafter before the
+            # last accepted token. Deliver single-token commits in order so the
+            # drafter rewinds at the first difference and replays the rest.
+            reused_suffix = (
+                fresh_rows is not None
+                and not fresh_rows[row_index]
+                and result.num_proposed_drafts_per_req_cpu[row_index] > 0
             )
+            segments = ([token] for token in tokens) if reused_suffix else (tokens,)
+            for segment in segments:
+                control_batch.verify_commit_messages.append(
+                    VerifyCommit(
+                        request_id=mirror_request_id,
+                        src_verifier_rank=self.src_verifier_rank,
+                        dst_drafter_rank=dst_drafter_rank,
+                        pre_verify_committed_len=pre_output_len,
+                        committed_tokens=segment,
+                    )
+                )
+                pre_output_len += len(segment)
         if self.data_plane is not None:
             for dst_drafter_rank in sorted(control_batches):
                 control_batch = control_batches[dst_drafter_rank]

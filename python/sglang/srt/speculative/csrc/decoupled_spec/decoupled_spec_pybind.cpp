@@ -2956,7 +2956,8 @@ class GpuDraftTailBufferCore {
       uintptr_t commit_mask,
       int64_t accept_token_stride,
       int64_t batch_size,
-      uintptr_t forward_stream) {
+      uintptr_t forward_stream,
+      uintptr_t unconfirmed_suffix) {
     if (batch_size < 0) {
       throw std::runtime_error(
           "GPU draft-tail critical commit batch size must be non-negative");
@@ -3002,7 +3003,8 @@ class GpuDraftTailBufferCore {
         last_op_seqs_,
         error_codes_,
         error_op_seqs_,
-        forward_stream_ptr);
+        forward_stream_ptr,
+        reinterpret_cast<int64_t*>(unconfirmed_suffix));
     check_cuda(
         cudaEventRecord(slot.applied, forward_stream_ptr),
         "cudaEventRecord GPU draft-tail commit applied");
@@ -3022,7 +3024,8 @@ class GpuDraftTailBufferCore {
       int64_t batch_size,
       uintptr_t verify_stream,
       bool allow_partial,
-      int64_t required_tail_len) {
+      int64_t required_tail_len,
+      uintptr_t unconfirmed_suffix) {
     if (batch_size < 0) {
       throw std::runtime_error("GPU draft-tail batch size must be non-negative");
     }
@@ -3070,7 +3073,8 @@ class GpuDraftTailBufferCore {
         pending_prefix_fast_forward_cts_,
         reinterpret_cast<void*>(verify_stream),
         allow_partial,
-        required_tail_len);
+        required_tail_len,
+        reinterpret_cast<int64_t*>(unconfirmed_suffix));
   }
 
   void select_mock_snapshot(
@@ -5485,7 +5489,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("commit_mask"),
           py::arg("accept_token_stride"),
           py::arg("batch_size"),
-          py::arg("forward_stream"))
+          py::arg("forward_stream"),
+          py::arg("unconfirmed_suffix") = 0)
       .def(
           "select_snapshot_native",
           &GpuDraftTailBufferCore::select_snapshot,
@@ -5501,7 +5506,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("batch_size"),
           py::arg("verify_stream"),
           py::arg("allow_partial"),
-          py::arg("required_tail_len"))
+          py::arg("required_tail_len"),
+          py::arg("unconfirmed_suffix") = 0)
       .def(
           "prepare_decode_native",
           &GpuDraftTailBufferCore::prepare_decode,

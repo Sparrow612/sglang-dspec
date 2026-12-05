@@ -36,6 +36,7 @@ from sglang.srt.configs.model_config import (
     is_kimi_k31,
     is_minimax_sparse,
     is_q8_raw_fp8_nope_layout,
+    is_qwen3_5,
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
@@ -85,6 +86,7 @@ from sglang.srt.mem_cache.memory_pool import (
     NoOpMHATokenToKVPool,
     PageMajorMHATokenToKVPool,
     ReqToTokenPool,
+    StandaloneGDNRequestTable,
     UnlimitedOCRV2KVPool,
     get_minimax_sparse_index_dtype,
     spec_intermediate_bytes_per_req,
@@ -444,6 +446,16 @@ class KVCacheConfigurator:
             and self.spec_algorithm.is_dspark()
             and not self.is_draft_worker
         )
+
+    @property
+    def standalone_gdn_draft(self):
+        """Config of the separate Qwen3.5 drafter whose pools this target budgets."""
+        if self.is_draft_worker or not self.spec_algorithm.is_standalone():
+            return None
+        draft = self.spec_aux_config.draft_model_config
+        if draft is not None and is_qwen3_5(draft.hf_config):
+            return draft
+        return None
 
     @property
     def draft_attn_tp_size(self) -> int:
@@ -903,7 +915,18 @@ class KVCacheConfigurator:
             draft_owns_state = (
                 self.draft_owns_its_depth and req_to_token_pool.holds_state_slots
             )
-            if draft_owns_state:
+            if self.spec_algorithm.is_standalone() and is_qwen3_5(
+                self.model_config.hf_config
+            ):
+                draft_owns_state = True
+                req_to_token_pool = StandaloneGDNRequestTable(
+                    req_to_token_pool,
+                    num_steps=get_spec().speculative_num_steps,
+                    cache_params=self.mambaish_config.mamba2_cache_params,
+                    layer_ids=self._get_mamba_layer_ids_for_req_pool(),
+                    device=self.device,
+                )
+            elif draft_owns_state:
                 # speculative_num_draft_tokens=None: draft heads never run
                 # TARGET_VERIFY, so their pools skip the per-step intermediate
                 # (SpeculativeState) buffers only the target pool consumes.
@@ -2882,6 +2905,10 @@ class KVCacheConfigurator:
         full_attention_layer_ids = (
             [0]
             if self.is_draft_worker
+            and not (
+                self.spec_algorithm.is_standalone()
+                and is_qwen3_5(self.model_config.hf_config)
+            )
             else [
                 i
                 for i in self.mambaish_config.full_attention_layer_ids
@@ -3016,7 +3043,6 @@ class KVCacheConfigurator:
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),
             head_dim=self.model_config.head_dim,
-            # if draft worker, we only need 1 attention layer's kv pool
             full_attention_layer_ids=full_attention_layer_ids,
             device=self.device,
             mamba_pool=state_pool,
@@ -3415,6 +3441,19 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        draft = self.standalone_gdn_draft
+        if draft is not None:
+            # STANDALONE resolves max_running_requests before pool sizing. Each
+            # draft row owns its committed state and one bank per proposal.
+            reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+            rows = self._req_pool_rows(reqs) + self._req_pool_pre_alloc_size() + 1
+            state = hybrid_gdn_config(draft).mamba2_cache_params
+            draft_state_bytes = (
+                rows
+                * (get_spec().speculative_num_steps + 1)
+                * state.mamba_cache_per_req
+            )
+            rest_memory -= draft_state_bytes / (1 << 30)
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)

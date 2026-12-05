@@ -79,6 +79,57 @@ class TestCppGpuDraftTailBuffer(CustomTestCase):
         self.verifier.close()
         self.context.destroy(linger=0)
 
+    def test_rejected_suffix_requires_same_epoch_cursor_and_greedy_selection(self):
+        with envs.SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX.override(True):
+            tail = CppGpuDraftTailBuffer(
+                device="cuda:0",
+                num_seats=2,
+                num_draft_tokens=3,
+                landing_stream=self.landing_stream,
+            )
+        self.addCleanup(tail.close)
+        seats = torch.tensor([1], device="cuda:0")
+        epochs = torch.tensor([33], device="cuda:0")
+        tail.request_epochs[1] = 33
+        tail.prompt_lens[1] = 2
+        tail.committed_lens[1] = tail.can_accept_prefix_lens[1] = 0
+        tail.raw_tail_lens[1] = tail.consumable_tail_lens[1] = 6
+        tail.tail_tokens[1, :6] = torch.arange(10, 16, device="cuda:0")
+
+        def commit(cursor, tokens):
+            tail.apply_verify_commit_from_device(
+                seats,
+                epochs,
+                torch.full_like(seats, cursor + 1),
+                torch.tensor(
+                    tokens + [0] * (4 - len(tokens)), dtype=torch.int32, device="cuda:0"
+                ),
+                torch.full_like(seats, len(tokens), dtype=torch.int32),
+                accept_token_stride=4,
+            )
+
+        def select(cursor, epoch=33, allow=True):
+            out, _ = tail.select_snapshot(
+                seats,
+                torch.full_like(seats, cursor + 1),
+                torch.zeros_like(seats),
+                request_epochs=torch.full_like(seats, epoch),
+                allow_unconfirmed_suffix=allow,
+            )
+            return out.tolist()[0]
+
+        self.assertEqual(select(0), [10, 11, 12, 3, 1])
+        commit(0, [10, 99])
+        self.assertEqual(select(2, allow=False), [0, 0, 0, 0, 0])
+        self.assertEqual(select(2, epoch=34), [0, 0, 0, 0, 0])
+        # These are target-verifiable guesses. They never become a fresh tail.
+        self.assertEqual(select(2), [12, 13, 14, 3, 0])
+        self.assertEqual(tail.raw_tail_lens[1].item(), 0)
+        self.assertEqual(tail.pending_expected_lens[1].item(), 1)
+        commit(2, [12, 88])
+        self.assertEqual(select(4), [0, 0, 0, 0, 0])
+        self.assertEqual(tail.pending_expected_lens[1].item(), 3)
+
     def test_strict_buffer_preallocates_the_landing_ring(self):
         with envs.SGLANG_DECOUPLED_SPEC_ALLOW_PARTIAL.override(False):
             tail = CppGpuDraftTailBuffer(

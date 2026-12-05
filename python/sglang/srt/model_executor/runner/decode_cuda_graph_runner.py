@@ -74,6 +74,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.mem_cache.memory_pool import StandaloneGDNRequestTable
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -194,6 +195,25 @@ def ragged_verify_compact_graphs_enabled(spec_algorithm: SpeculativeAlgorithm) -
     from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 
     return ragged_verify_compact_enabled()
+
+
+def stage_spec_verify_token_mask(
+    graph_mask: torch.Tensor,
+    live_mask: Optional[torch.Tensor],
+    raw_tokens: int,
+    graph_tokens: int,
+) -> None:
+    """Refresh only the captured token range, including its padding."""
+    if not 0 <= raw_tokens <= graph_tokens <= graph_mask.numel():
+        raise ValueError("Verify token counts exceed the captured graph mask")
+    if live_mask is not None and live_mask.shape != (raw_tokens,):
+        raise ValueError("The verify mask must have one element per live token lane")
+    if live_mask is None:
+        graph_mask[:raw_tokens].fill_(True)
+    else:
+        graph_mask[:raw_tokens].copy_(live_mask)
+    if raw_tokens < graph_tokens:
+        graph_mask[raw_tokens:graph_tokens].zero_()
 
 
 def build_replay_fb_view(
@@ -351,8 +371,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ):
         self.enable_mamba_cache_routing = (
             get_disagg().decoupled_spec_role == "drafter"
-            and mambaish_config(model_runner.model_config) is not None
-        )
+            or isinstance(model_runner.req_to_token_pool, StandaloneGDNRequestTable)
+        ) and mambaish_config(model_runner.model_config) is not None
         super().__init__(model_runner)
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
@@ -617,6 +637,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
             aux_hidden_states_width=self.model_runner.get_aux_hidden_states_width(),
+        )
+        # This tensor belongs to this runner. Each captured verify reads a
+        # prefix with its exact graph width, across every replay.
+        self.spec_verify_token_mask = (
+            torch.ones(self.max_num_token, dtype=torch.bool, device=self.device)
+            if model_runner.spec_algorithm.is_decoupled_verify()
+            and envs.SGLANG_OPT_DECOUPLED_VERIFY_TOKEN_MASK.get()
+            else None
         )
         # Real rows in each DP rank's slot of the gathered MoE input, so routing
         # skips the padding rows; refreshed on every replay (_set_dp_real_rows).
@@ -1343,6 +1371,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             spec_algorithm=self.model_runner.spec_algorithm,
             spec_info=spec_info,
             ragged_verify_layout=capture_ragged_verify_layout,
+            spec_verify_token_mask=(
+                self.spec_verify_token_mask[:num_tokens]
+                if self.spec_verify_token_mask is not None
+                else None
+            ),
             capture_hidden_mode=self.capture_hidden_mode,
             # Maintained only under expert parallelism; None elsewhere so routing
             # does not mask every row against a never-filled zero count.
@@ -1808,6 +1841,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens = bs * self.captured_req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
+            )
+
+        if self.spec_verify_token_mask is not None:
+            stage_spec_verify_token_mask(
+                self.spec_verify_token_mask,
+                forward_batch.spec_verify_token_mask,
+                raw_num_token,
+                padded_num_tokens,
             )
 
         if self.enable_mamba_cache_routing and (

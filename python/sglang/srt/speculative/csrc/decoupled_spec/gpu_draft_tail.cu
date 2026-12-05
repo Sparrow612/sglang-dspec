@@ -689,7 +689,8 @@ __global__ void apply_gpu_draft_tail_verify_commit_kernel(
     int64_t* __restrict__ tail_tokens,
     const int64_t* __restrict__ last_op_seqs,
     int64_t* __restrict__ error_codes,
-    int64_t* __restrict__ error_op_seqs) {
+    int64_t* __restrict__ error_op_seqs,
+    int64_t* __restrict__ unconfirmed_suffix) {
   const int64_t batch_index = static_cast<int64_t>(blockIdx.x);
   if (batch_index >= batch_size || threadIdx.x != 0) return;
   if (commit_mask != nullptr && !commit_mask[batch_index]) return;
@@ -799,6 +800,20 @@ __global__ void apply_gpu_draft_tail_verify_commit_kernel(
         ++match_len;
       }
       const bool resident_mismatch = match_len < raw_tail_len;
+      // Save only candidates beyond the new absolute cursor. The target will
+      // score them on its true prefix; these do not advance the drafter state.
+      if (unconfirmed_suffix != nullptr && match_len < accept_len &&
+          raw_tail_len > accept_len) {
+        auto* suffix = unconfirmed_suffix + seat * (tail_capacity + 3);
+        const int64_t remainder = raw_tail_len - accept_len;
+        atomic_store_relaxed(suffix, expected_request_epoch);
+        atomic_store_relaxed(suffix + 1, committed_len + accept_len);
+        atomic_store_relaxed(suffix + 2, remainder);
+        for (int64_t j = 0; j < remainder; ++j) {
+          atomic_store_relaxed(
+              suffix + 3 + j, atomic_load_relaxed(seat_tail + accept_len + j));
+        }
+      }
 
       if (match_len > 0) {
         for (int64_t i = match_len; i < raw_tail_len; ++i) {
@@ -1467,7 +1482,8 @@ __global__ void select_gpu_draft_tail_kernel(
     const int64_t* __restrict__ error_op_seqs,
     const int64_t* __restrict__ pending_prefix_fast_forward_cts,
     bool allow_partial,
-    int64_t required_tail_len) {
+    int64_t required_tail_len,
+    const int64_t* __restrict__ unconfirmed_suffix) {
   for (int64_t batch_index = blockIdx.x * blockDim.x + threadIdx.x;
        batch_index < batch_size;
        batch_index += gridDim.x * blockDim.x) {
@@ -1569,6 +1585,21 @@ __global__ void select_gpu_draft_tail_kernel(
             out[i] = atomic_load_relaxed(
                 tail_tokens + seat * tail_capacity + i);
           }
+        }
+      }
+
+      if (allow_partial && unconfirmed_suffix != nullptr &&
+          reason == GpuDraftTailSelectReason::kPendingPrefix) {
+        const auto* suffix = unconfirmed_suffix + seat * (tail_capacity + 3);
+        const int64_t remainder = atomic_load_relaxed(suffix + 2);
+        if (atomic_load_relaxed(suffix) == expected_epoch &&
+            atomic_load_relaxed(suffix + 1) == committed_len &&
+            remainder > 0 && remainder <= tail_capacity) {
+          selected_len = remainder < num_draft_tokens ? remainder : num_draft_tokens;
+          for (int64_t j = 0; j < selected_len; ++j) {
+            out[j] = atomic_load_relaxed(suffix + 3 + j);
+          }
+          reason = GpuDraftTailSelectReason::kUnconfirmedSuffix;
         }
       }
 
@@ -2066,7 +2097,8 @@ void launch_apply_gpu_draft_tail_verify_commit(
     const int64_t* last_op_seqs,
     int64_t* error_codes,
     int64_t* error_op_seqs,
-    void* stream) {
+    void* stream,
+    int64_t* unconfirmed_suffix) {
   if (batch_size <= 0) return;
   apply_gpu_draft_tail_verify_commit_kernel<<<
       static_cast<unsigned int>(batch_size),
@@ -2095,7 +2127,8 @@ void launch_apply_gpu_draft_tail_verify_commit(
       tail_tokens,
       last_op_seqs,
       error_codes,
-      error_op_seqs);
+      error_op_seqs,
+      unconfirmed_suffix);
   check_cuda(
       cudaGetLastError(),
       "apply_gpu_draft_tail_verify_commit_kernel");
@@ -2129,7 +2162,8 @@ void launch_select_gpu_draft_tail(
     const int64_t* pending_prefix_fast_forward_cts,
     void* stream,
     bool allow_partial,
-    int64_t required_tail_len) {
+    int64_t required_tail_len,
+    const int64_t* unconfirmed_suffix) {
   if (batch_size <= 0) return;
   // A strict selector occupies only one CTA, leaving SM capacity for landing
   // kernels regardless of batch size. Partial selection keeps its usual grid.
@@ -2169,7 +2203,8 @@ void launch_select_gpu_draft_tail(
       error_op_seqs,
       pending_prefix_fast_forward_cts,
       allow_partial,
-      required_tail_len);
+      required_tail_len,
+      unconfirmed_suffix);
   check_cuda(cudaGetLastError(), "select_gpu_draft_tail_kernel");
 }
 

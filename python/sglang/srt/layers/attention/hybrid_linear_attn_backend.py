@@ -40,7 +40,10 @@ from sglang.srt.layers.attention.mamba.replay_state_indices_validator import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayer
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridReqToTokenPool,
+    StandaloneGDNRequestTable,
+)
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -123,7 +126,12 @@ class MambaAttnBackendBase(AttentionBackend):
         self.forward_metadata: ForwardMetadata = None
         self.state_indices_list = []
         self.state_src_indices_list = (
-            [] if get_disagg().decoupled_spec_role == "drafter" else None
+            []
+            if (
+                get_disagg().decoupled_spec_role == "drafter"
+                or isinstance(model_runner.req_to_token_pool, StandaloneGDNRequestTable)
+            )
+            else None
         )
         # Static (max_bs,) track-dest buffer captured by pointer, refreshed in-place
         # each replay; the captured track-save reads this, not the InputBuffer slot.

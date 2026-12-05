@@ -50,6 +50,7 @@ enum class GpuDraftTailSelectReason : int64_t {
   kVersionChanged = 11,
   kLogicalCursorMismatch = 12,
   kPendingPrefix = 13,
+  kUnconfirmedSuffix = 14,
 };
 
 // seat, op sequence, request epoch, op, arg0, arg1, reserved, token count, then
@@ -269,7 +270,8 @@ void launch_apply_gpu_draft_tail_verify_commit(
     const int64_t* last_op_seqs,
     int64_t* error_codes,
     int64_t* error_op_seqs,
-    void* stream);
+    void* stream,
+    int64_t* unconfirmed_suffix);
 
 /**
  * Materialize one immutable verify-local snapshot per batch row. compact_out
@@ -307,7 +309,8 @@ void launch_select_gpu_draft_tail(
     const int64_t* pending_prefix_fast_forward_cts,
     void* stream,
     bool allow_partial,
-    int64_t required_tail_len);
+    int64_t required_tail_len,
+    const int64_t* unconfirmed_suffix);
 
 /**
  * Offline-profiler selector. It performs the same row-indexed GPU tail reads

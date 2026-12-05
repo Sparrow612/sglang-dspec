@@ -614,6 +614,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     spec_info: Optional[SpecInput] = None
     # Per-request target-verify geometry.
     ragged_verify_layout: Optional[RaggedVerifyLayout] = None
+    # Token-major mask of a rectangular speculative verify. Graph padding
+    # and unavailable draft lanes are false; each live anchor is true.
+    spec_verify_token_mask: Optional[torch.Tensor] = None
 
     # === Derived from ScheduleBatch.reqs ===
     # True for synthetic capture batches; init_new snapshots real request ranges.
@@ -984,6 +987,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_hidden_states_before_norm: bool,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
+        spec_verify_token_mask: Optional[torch.Tensor] = None,
         extend_position_info=None,
         spec_mrope_positions: Optional[torch.Tensor] = None,
         pp_loras: Optional[set[Optional[str]]] = None,
@@ -1138,6 +1142,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
             ragged_verify_layout=ragged_verify_layout,
+            spec_verify_token_mask=spec_verify_token_mask,
         )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,

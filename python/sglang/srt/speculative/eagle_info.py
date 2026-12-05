@@ -42,6 +42,8 @@ class EagleVerifyInput(SpecInput):
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
+    # True for the anchor and the selected draft tokens of a rectangular chain.
+    spec_verify_token_mask: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_VERIFY)

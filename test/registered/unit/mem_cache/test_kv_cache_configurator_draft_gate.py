@@ -153,6 +153,38 @@ class TestDraftBindingDispatch(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
+    def test_standalone_draft_banks_are_private_and_use_draft_layers(self):
+        """Target token locations are shared, but target state-slot ids and
+        storage would address the wrong model's heads and layers."""
+        from sglang.srt.mem_cache.memory_pool import StandaloneGDNRequestTable
+
+        target = SimpleNamespace(
+            req_to_token=torch.zeros((4, 32), dtype=torch.int32),
+            req_generation=torch.arange(4),
+            size=3,
+            row_width=32,
+            req_index_to_mamba_index_mapping=torch.tensor([0, 19, 2, 14]),
+        )
+        params = SimpleNamespace(
+            shape=SimpleNamespace(conv=[(6, 3)], temporal=(2, 3, 3)),
+            dtype=SimpleNamespace(conv=torch.bfloat16, temporal=torch.float32),
+            is_kda=False,
+        )
+        draft = StandaloneGDNRequestTable(
+            target, num_steps=2, cache_params=params, layer_ids=[0, 2], device="cpu"
+        )
+        self.assertIs(draft.req_to_token, target.req_to_token)
+        self.assertIs(draft.req_generation, target.req_generation)
+        self.assertEqual(draft.get_mamba_indices(torch.tensor([1, 3])).tolist(), [1, 3])
+        self.assertEqual(draft.state.layer_map, {0: 0, 2: 1})
+        mem = draft.state.pool.mamba_cache
+        self.assertEqual(mem.temporal.shape[:2], (2, 12))
+        self.assertEqual(mem.temporal.dtype, torch.float32)
+        self.assertEqual(mem.conv[0].dtype, torch.bfloat16)
+        self.assertEqual(
+            target.req_index_to_mamba_index_mapping.tolist(), [0, 19, 2, 14]
+        )
+
     def _swa_allocator(
         self,
         *,

@@ -1990,6 +1990,10 @@ class Envs:
     SGLANG_DECOUPLED_SPEC_USE_CPP_PYBIND = EnvBool(False)
     # If disabled, GPU selection waits for every live row's requested draft tail.
     SGLANG_DECOUPLED_SPEC_ALLOW_PARTIAL = EnvBool(True)
+    # Greedy verification may score position-aligned tokens from the rejected
+    # draft branch while the drafter is catching up to the target prefix.
+    SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX = EnvBool(False)
+    SGLANG_OPT_DECOUPLED_VERIFY_TOKEN_MASK = EnvBool(False)
     # Optional absolute libzmq path used by the JIT-loaded native transport.
     SGLANG_DECOUPLED_SPEC_ZMQ_LIB = EnvStr(None)
     # Complete scheduler-cycle cost profile consumed by the decoupled verifier.

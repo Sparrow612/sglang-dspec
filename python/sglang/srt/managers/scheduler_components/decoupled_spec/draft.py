@@ -380,6 +380,7 @@ class DecoupledDraftManager:
                 ]
             return
 
+        prefill_clear_rows = []
         for req_index, req in enumerate(batch.reqs):
             if req.kv.mamba_pool_idx is None:
                 raise RuntimeError(
@@ -432,6 +433,10 @@ class DecoupledDraftManager:
                     position=len(req.origin_input_ids) + len(req.output_ids),
                 )
                 src_slot_id = dst_slot_id
+                if batch.prefix_lens[req_index] == 0:
+                    # The ring allocator recycles dirty state. Only a fresh
+                    # prefill starts from zero; later chunks continue in place.
+                    prefill_clear_rows.append(req_index)
                 if gpu_managed_batch:
                     state = self._state_for_req(req)
                     state.kv_highwater_len = max(
@@ -453,6 +458,14 @@ class DecoupledDraftManager:
         )
         batch.mamba_cache_src_indices = route_slice[0]
         batch.mamba_cache_dst_indices = route_slice[1]
+        if prefill_clear_rows:
+            # The ordinary clear list addresses the request's primary slot.
+            # The GDN prefill kernel reads and writes the routed ring slot.
+            ring_slots = route_slice[1][prefill_clear_rows]
+            existing = batch.mamba_clear_indices
+            batch.mamba_clear_indices = (
+                ring_slots if existing is None else torch.cat((existing, ring_slots))
+            )
 
     def abort_request(self, req: Req, reason: str = "abort") -> None:
         # Drafter requests are owned by verifier controls, not HTTP clients.

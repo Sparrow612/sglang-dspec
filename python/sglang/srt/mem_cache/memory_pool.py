@@ -1570,6 +1570,55 @@ class MambaPool:
         return self.mamba_cache.mem_usage_bytes()
 
 
+class StandaloneGDNRequestTable:
+    """A full-model draft shares token rows but keeps recurrent states by row.
+
+    Row i owns recurrent slot i for its committed prefix. Each additional
+    bank holds one speculative step for every row, including padding row 0.
+    The scheduler allocates and retires rows through the target table.
+    """
+
+    holds_state_slots = True
+    state_sub_pool = "standalone_draft_state"
+    enable_mamba_extra_buffer = False
+    enable_mamba_extra_buffer_lazy = False
+
+    def __init__(self, target, *, num_steps, cache_params, layer_ids, device):
+        self.target = target
+        self.req_generation = target.req_generation
+        self.req_to_token = target.req_to_token
+        self.size = target.size
+        self.row_width = target.row_width
+        self.device = device
+        num_rows = self.req_to_token.shape[0]
+        self.req_index_to_mamba_index_mapping = torch.arange(
+            num_rows, dtype=torch.int32, device=device
+        )
+        self.state = StateStorage.empty(self.state_sub_pool)
+        self.state.pool = MambaPool(
+            size=(num_steps + 1) * num_rows - 1,
+            spec_state_size=0,
+            cache_params=cache_params,
+            mamba_layer_ids=layer_ids,
+            device=device,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+        )
+        self.state.layer_map = {layer_id: i for i, layer_id in enumerate(layer_ids)}
+
+    def schedulable_token_capacity(self, physical_capacity: int) -> int:
+        return self.target.schedulable_token_capacity(physical_capacity)
+
+    def reset_aux_cache_allocator(self) -> None:
+        # The scheduler resets the shared row auxiliary cache through its target table.
+        pass
+
+    def get_mamba_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
+        return self.req_index_to_mamba_index_mapping[req_indices]
+
+    def translate_mamba_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        return indices
+
+
 class HybridReqToTokenPool(ReqToTokenPool):
     """A memory pool that maps a request to its token locations."""
 

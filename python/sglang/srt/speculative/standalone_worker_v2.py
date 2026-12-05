@@ -2,6 +2,7 @@ import logging
 from typing import Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.model_config import is_qwen3_5
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
@@ -27,6 +28,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
     get_plan_stream,
 )
+from sglang.srt.speculative.standalone_gdn_draft import StandaloneGdnDraft
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +101,69 @@ class StandaloneDraftWorker(EagleDraftWorker):
         self.dsa_extend_topk_buf = None
         # _draft_extend_for_prefill reads this; the KV-only split is for NextN drafts.
         self.can_split_prefill_draft_extend = False
+        self.gdn = (
+            StandaloneGdnDraft(self)
+            if is_qwen3_5(self.draft_runner.model_config.hf_config)
+            else None
+        )
+
+    def init_attention_backends(self):
+        if self.gdn is None:
+            return super().init_attention_backends()
+        with (
+            draft_pp_context(),
+            draft_tp_context(self.parallel_layout),
+            draft_model_scope(),
+        ):
+            # This runner executes ordinary autoregressive forwards. The target
+            # retains its STANDALONE algorithm and its TARGET_VERIFY graph.
+            self.draft_runner.spec_algorithm = SpeculativeAlgorithm.NONE
+            self.draft_worker.init_attention_backends()
+            self.draft_attn_backend = self.draft_extend_attn_backend = (
+                self.draft_runner.attn_backend
+            )
+
+    def init_cuda_graphs(self):
+        if self.gdn is None:
+            return super().init_cuda_graphs()
+        with (
+            draft_pp_context(),
+            draft_tp_context(self.parallel_layout),
+            draft_model_scope(),
+        ):
+            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=True)
+            self.cuda_graph_runner = self.draft_runner.decode_cuda_graph_runner
+            self.cuda_graph_runner_for_draft_extend = None
+
+    def draft(self, batch, *, with_topology=False):
+        if self.gdn is None:
+            return super().draft(batch, with_topology=with_topology)
+        return self.gdn.propose(batch, with_topology=with_topology)
+
+    def _draft_extend_for_prefill(
+        self,
+        batch,
+        target_hidden_states,
+        next_token_ids,
+        mm_input_embeds=None,
+        iteration_ids=None,
+    ):
+        if self.gdn is None:
+            return super()._draft_extend_for_prefill(
+                batch,
+                target_hidden_states,
+                next_token_ids,
+                mm_input_embeds,
+                iteration_ids,
+            )
+        return self.gdn.prefill(batch, next_token_ids)
+
+    def _draft_extend_for_decode(self, batch, batch_result, iteration_ids=None):
+        if self.gdn is None:
+            return super()._draft_extend_for_decode(
+                batch, batch_result, iteration_ids=iteration_ids
+            )
+        return self.gdn.commit(batch, batch_result)
 
     def alloc_memory_pool(
         self,
@@ -146,6 +211,7 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.gpu_id = gpu_id
         self.device = get_device().device
+        self.enable_dp_spec_prefill_coordination = False
         self._target_worker = target_worker
         self.page_size = get_schedule().page_size
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(

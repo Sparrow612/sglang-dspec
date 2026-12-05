@@ -277,6 +277,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     k_states_buffer=None,
     g_states_buffer=None,
     CACHE_U_TUPLES: tl.constexpr = False,
+    verify_token_mask=None,
+    VERIFY_MASK_BLOCK: tl.constexpr = 0,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -379,6 +381,17 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     cache_idx = -1
     if CACHE_INTERMEDIATE_STATES or CACHE_U_TUPLES:
         cache_idx = tl.load(intermediate_state_indices + i_n).to(tl.int64)
+
+    if VERIFY_MASK_BLOCK:
+        # Each request keeps its physical row at bos. The anchor and valid
+        # drafts form a contiguous prefix; the row's unused scratch steps
+        # cannot be committed. Keep downstream padded activations defined.
+        offsets = tl.arange(0, VERIFY_MASK_BLOCK)
+        valid = tl.load(verify_token_mask + bos + offsets, mask=offsets < T, other=0)
+        valid_steps = tl.sum(valid.to(tl.int32), axis=0)
+        for pad_step in range(valid_steps, T):
+            tl.store(p_o + pad_step * HV * V, 0.0, mask=mask_v)
+        T = valid_steps
 
     step_idx = 0
     for _ in range(0, T):
@@ -698,6 +711,7 @@ def fused_sigmoid_gating_delta_rule_update(
     k_states_buffer: Optional[torch.Tensor] = None,
     g_states_buffer: Optional[torch.Tensor] = None,
     final_state_indices: Optional[torch.Tensor] = None,
+    verify_token_mask: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -733,6 +747,22 @@ def fused_sigmoid_gating_delta_rule_update(
     # KDA decode also passes 4-D [B, T, H, K], where [-2] is the head stride, not the
     # token stride; take dim 1 explicitly for that layout.
     stride_a = a.stride()[1] if a.ndim == 4 else a.stride()[-2]
+    if verify_token_mask is not None:
+        if (
+            not disable_state_update
+            or retrieve_parent_token is not None
+            or cu_seqlens is None
+            or not cache_steps
+        ):
+            raise ValueError("A verify token mask requires linear target verification")
+        if (
+            verify_token_mask.ndim != 1
+            or verify_token_mask.numel() < B * T
+            or verify_token_mask.dtype != torch.bool
+            or verify_token_mask.device != q.device
+            or not verify_token_mask.is_contiguous()
+        ):
+            raise ValueError("The verify token mask must cover the physical token rows")
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     use_pdl = is_arch_support_pdl()
@@ -895,6 +925,10 @@ def fused_sigmoid_gating_delta_rule_update(
         k_states_buffer=k_states_buffer,
         g_states_buffer=g_states_buffer,
         CACHE_U_TUPLES=u_states_buffer is not None,
+        verify_token_mask=verify_token_mask,
+        VERIFY_MASK_BLOCK=(
+            triton.next_power_of_2(cache_steps) if verify_token_mask is not None else 0
+        ),
         ring_indices=ring_indices
         if ring_indices is not None
         else initial_state_indices,

@@ -341,9 +341,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
         u_states_buffer: torch.Tensor = None,
         k_states_buffer: torch.Tensor = None,
         g_states_buffer: torch.Tensor = None,
+        verify_token_mask: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
-        tuple_args = {}
+        verify_args = {}
         if (
             u_states_buffer is not None
             or k_states_buffer is not None
@@ -353,11 +354,13 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 raise NotImplementedError(
                     "Lossless GDN verification is not supported on CPU, NPU, or XPU"
                 )
-            tuple_args = {
+            verify_args = {
                 "u_states_buffer": u_states_buffer,
                 "k_states_buffer": k_states_buffer,
                 "g_states_buffer": g_states_buffer,
             }
+        if verify_token_mask is not None and q.device.type == "cuda":
+            verify_args["verify_token_mask"] = verify_token_mask
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -380,5 +383,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
             intermediate_state_indices=intermediate_state_indices,
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
-            **tuple_args,
+            **verify_args,
         )

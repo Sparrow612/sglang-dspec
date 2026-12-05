@@ -190,6 +190,7 @@ def _make_model_runner(
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None
+    mr.standalone_gdn_draft = None
 
     return mr
 
@@ -779,6 +780,45 @@ class TestAllSWAConfigurator(CustomTestCase):
 
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
+
+    def test_standalone_gdn_draft_only_charges_its_own_full_attention_rows(self):
+        """An external 24-layer GDN draft writes KV for six full layers.
+        Pricing all 24 with the target's KV head geometry loses capacity."""
+        import torch
+
+        from sglang.srt.model_executor.pool_configurator import (
+            create_memory_pool_configurator,
+        )
+
+        mr = _make_model_runner(self, num_layers=16)
+        mr.spec_algorithm.is_standalone.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 24
+        mr.standalone_gdn_draft = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                full_attention_layer_ids=[3, 7, 11, 15, 19, 23]
+            ),
+            get_num_kv_heads=lambda tp_size, dcp_size: 1,
+            head_dim=256,
+            v_head_dim=256,
+            quantization=None,
+            dtype=torch.float32,
+        )
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.draft_attn_tp_size = 4
+        with (
+            mock_cpu_env(tp_size=4),
+            patch(
+                "torch._utils._element_size", side_effect=lambda dtype: dtype.itemsize
+            ),
+        ):
+            cfg = create_memory_pool_configurator(mr)
+            target_per_token = 16 * _full_per_token(mr)
+            draft_per_token = 6 * (256 + 256) * torch.float32.itemsize
+            budget = (target_per_token + draft_per_token) * 128
+            self.assertEqual(
+                cfg.calculate_pool_sizes(budget, page_size=1).max_total_num_tokens, 128
+            )
 
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""

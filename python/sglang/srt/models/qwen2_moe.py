@@ -371,6 +371,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 config.model_type == "qwen3_5_moe_text" and uses_cutedsl_ar_fusion()
             ),
         )
+        self._mask_spec_verify_experts = (
+            _is_cuda
+            and config.model_type == "qwen3_5_moe_text"
+            and quant_config is None
+            and get_parallel().moe_ep_size == 1
+            and self.moe_a2a_backend.is_none()
+            and self.experts.runner_backend is not None
+            and self.experts.runner_backend.is_triton()
+        )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
@@ -727,6 +736,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         *,
         defer_finalize: bool = False,
+        spec_verify_token_mask: Optional[torch.Tensor] = None,
     ):
         if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
             topk_output = _smallm_router_topk_output(self, hidden_states)
@@ -750,6 +760,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
+        if (
+            spec_verify_token_mask is not None
+            and self._mask_spec_verify_experts
+            and hidden_states.dtype == torch.bfloat16
+            and spec_verify_token_mask.shape == (hidden_states.shape[0],)
+            and isinstance(topk_output, StandardTopKOutput)
+        ):
+            # The local Triton expert kernels skip the -1 route. Mask after
+            # shared routes are appended, so padding cannot run either route.
+            topk_output = topk_output._replace(
+                topk_ids=torch.where(
+                    spec_verify_token_mask[:, None], topk_output.topk_ids, -1
+                )
+            )
         return self.experts(hidden_states, topk_output)
 
     def _gate_shared_output_out_of_place(
@@ -770,6 +794,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         use_fused_gate: bool = False,
         defer_finalize: bool = False,
+        spec_verify_token_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
 
@@ -817,7 +842,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # ===== END TO BE REFACTORED ====
 
         with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+            router_output = self._forward_router_experts(
+                hidden_states, spec_verify_token_mask=spec_verify_token_mask
+            )
 
         current_stream.wait_stream(self.alt_stream)
 
@@ -833,6 +860,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
         defer_finalize: bool = False,
     ) -> torch.Tensor:
+        token_mask = (
+            forward_batch.spec_verify_token_mask
+            if forward_batch is not None
+            and forward_batch.forward_mode.is_target_verify()
+            else None
+        )
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         if defer_finalize and num_tokens == 0:
@@ -876,6 +909,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             final_hidden_states, shared_output = self.forward_normal_dual_stream(
                 hidden_states,
                 use_fused_gate=use_fused_gate,
+                spec_verify_token_mask=token_mask,
                 defer_finalize=defer_finalize,
             )
         else:
@@ -887,7 +921,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     hidden_states, shared_output
                 )
             final_hidden_states = self._forward_router_experts(
-                hidden_states, defer_finalize=defer_finalize
+                hidden_states,
+                defer_finalize=defer_finalize,
+                spec_verify_token_mask=token_mask,
             )
 
         if defer_finalize:

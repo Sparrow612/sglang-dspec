@@ -6,9 +6,11 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.speculative.decoupled_verify_worker import (
     DECOUPLED_TAIL_SELECT_DEBUG_WIDTH,
     DecoupledVerifyWorker,
+    _verify_draft_lengths,
     select_decoupled_gpu_tail_snapshot,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -40,6 +42,7 @@ class _GpuTail:
         out_cursor=None,
         debug_out=None,
         required_tail_len=None,
+        allow_unconfirmed_suffix=False,
     ):
         self.calls.append((gpu_seats, request_epochs, seq_lens, bonus_tokens))
         if out is not None:
@@ -595,13 +598,15 @@ class TestDecoupledVerifyGpuSnapshot(CustomTestCase):
         initial_retrieve = torch.arange(
             batch_size * (num_draft_tokens + 1), dtype=torch.int64
         ).reshape(batch_size, num_draft_tokens + 1)
+        effective_lens = torch.tensor([0, 1, 1, 3])
         expected = initial_retrieve.clone()
         expected[
             torch.arange(batch_size),
-            torch.clamp(selected_lens, max=num_draft_tokens),
+            effective_lens,
         ] = -1
 
         worker = object.__new__(DecoupledVerifyWorker)
+        worker._verify_token_columns = torch.arange(num_draft_tokens + 1)
         worker.num_draft_tokens = num_draft_tokens
         worker.max_draft_tokens = num_draft_tokens
         worker.num_verify_tokens = num_draft_tokens + 1
@@ -658,11 +663,14 @@ class TestDecoupledVerifyGpuSnapshot(CustomTestCase):
             device=torch.device("cpu"),
         )
         selected_tokens = torch.zeros((batch_size, num_draft_tokens), dtype=torch.int64)
-        row_valid = torch.ones(batch_size, dtype=torch.int64)
+        row_valid = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
         tail_select_debug = torch.zeros((batch_size, 10), dtype=torch.int64)
         logical_committed_lens = torch.arange(batch_size, dtype=torch.int64)
 
+        allowed_suffix = []
+
         def select_snapshot(**kwargs):
+            allowed_suffix.append(kwargs["allow_unconfirmed_suffix"])
             landing_order.append(("select", None))
             return (
                 selected_tokens,
@@ -690,14 +698,99 @@ class TestDecoupledVerifyGpuSnapshot(CustomTestCase):
                 return_value=verify_input,
             ),
         ):
-            actual = worker._build_verify_input(batch)
+            with envs.SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX.override(True):
+                batch.sampling_info = SimpleNamespace(
+                    facts=SimpleNamespace(all_greedy=False)
+                )
+                worker._build_verify_input(batch)
+                self.assertEqual(
+                    batch.decoupled_selected_draft_lens.tolist(), selected_lens.tolist()
+                )
+                verify_input.retrieve_next_token.copy_(initial_retrieve)
+                landing_order.clear()
+                batch.sampling_info.facts.all_greedy = True
+                actual = worker._build_verify_input(batch)
+            self.assertEqual(allowed_suffix, [False, True])
 
         self.assertIs(actual, verify_input)
+        self.assertEqual(
+            batch.decoupled_selected_draft_lens.tolist(), effective_lens.tolist()
+        )
         self.assertEqual(landing_order, [("wait", landing_event), ("select", None)])
         self.assertIs(batch.decoupled_tail_select_debug, tail_select_debug)
+        self.assertEqual(
+            actual.spec_verify_token_mask.view(batch_size, -1).tolist(),
+            [
+                [True] * (n + 1) + [False] * (num_draft_tokens - n)
+                for n in effective_lens.tolist()
+            ],
+        )
         self.assertTrue(torch.equal(actual.retrieve_next_token, expected))
-        for row, terminal_index in enumerate(selected_lens.tolist()):
+        for row, terminal_index in enumerate(effective_lens.tolist()):
             self.assertEqual(actual.retrieve_next_token[row, terminal_index].item(), -1)
+
+    def test_first_reused_suffix_token_and_fresh_verify_width(self):
+        available = torch.tensor([3, 3, 2, 0], dtype=torch.int64)
+        fresh = torch.tensor([1, 0, 0, 0], dtype=torch.int64)
+        for k, enabled, expected in (
+            (3, True, [3, 1, 1, 0]),
+            (2, True, [2, 1, 1, 0]),
+            (1, True, [1, 1, 1, 0]),
+            (0, True, [0, 0, 0, 0]),
+            (3, False, [3, 3, 2, 0]),
+        ):
+            with self.subTest(k=k, enabled=enabled):
+                self.assertEqual(
+                    _verify_draft_lengths(
+                        available, fresh, k, single_reused_token=enabled
+                    ).tolist(),
+                    expected,
+                )
+
+    def test_verify_graph_mask_refresh_before_replay(self):
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            stage_spec_verify_token_mask,
+        )
+
+        graph = torch.zeros(12, dtype=torch.bool)
+        captured_view = graph[:9]
+        stage_spec_verify_token_mask(graph, None, 9, 9)
+        self.assertTrue(captured_view.all())
+        live = torch.tensor([True, False, False, True, True, False])
+        stage_spec_verify_token_mask(graph, live, 6, 9)
+        self.assertEqual(captured_view.tolist(), live.tolist() + [False] * 3)
+        stage_spec_verify_token_mask(graph, None, 3, 9)
+        self.assertEqual(captured_view.tolist(), [True] * 3 + [False] * 6)
+        with self.assertRaisesRegex(ValueError, "one element per live token"):
+            stage_spec_verify_token_mask(graph, torch.tensor([True]), 3, 9)
+
+    def test_local_verify_expert_routes(self):
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+        from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
+
+        ids = torch.tensor([[2, 3], [4, 5], [6, 7]])
+        topk = StandardTopKOutput(torch.ones_like(ids).float(), ids, None)
+        block = SimpleNamespace(
+            enable_shared_expert_fusion=False,
+            gate=lambda hidden: (hidden, None),
+            topk=lambda hidden, logits: topk,
+            experts=lambda hidden, routes: routes,
+        )
+        for supported, dtype, expected in (
+            (True, torch.bfloat16, [[2, 3], [-1, -1], [6, 7]]),
+            (False, torch.bfloat16, ids.tolist()),
+            (True, torch.float16, ids.tolist()),
+        ):
+            with self.subTest(supported=supported, dtype=dtype):
+                block._mask_spec_verify_experts = supported
+                output = Qwen2MoeSparseMoeBlock._forward_router_experts(
+                    block,
+                    torch.ones((3, 2), dtype=dtype),
+                    spec_verify_token_mask=torch.tensor([True, False, True]),
+                )
+                self.assertEqual(output.topk_ids.tolist(), expected)
+                self.assertIs(output.topk_weights, topk.topk_weights)
+                self.assertEqual(topk.topk_ids.tolist(), [[2, 3], [4, 5], [6, 7]])
 
 
 if __name__ == "__main__":

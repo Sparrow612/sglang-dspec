@@ -69,6 +69,21 @@ def build_decoupled_next_input(
     )
 
 
+def _verify_draft_lengths(
+    selected_lens: torch.Tensor,
+    row_valid: torch.Tensor,
+    verify_steps: int,
+    *,
+    single_reused_token: bool,
+) -> torch.Tensor:
+    if single_reused_token and verify_steps > 1:
+        # A rejected branch may supply one candidate while the drafter catches
+        # up. The target still verifies it against the committed prefix.
+        limit = torch.where(row_valid.bool(), verify_steps, 1)
+        return torch.minimum(selected_lens, limit)
+    return selected_lens.clamp_max(verify_steps)
+
+
 def select_decoupled_gpu_tail_snapshot(
     *,
     gpu_tail_buffer,
@@ -80,6 +95,7 @@ def select_decoupled_gpu_tail_snapshot(
     bonus_tokens: torch.Tensor,
     num_draft_tokens: int,
     required_tail_len: int | None = None,
+    allow_unconfirmed_suffix: bool = False,
     out: torch.Tensor | None = None,
     out_cursor: torch.Tensor | None = None,
     debug_out: torch.Tensor | None = None,
@@ -114,6 +130,7 @@ def select_decoupled_gpu_tail_snapshot(
                 out_cursor=out_cursor,
                 debug_out=debug_out,
                 required_tail_len=required_tail_len,
+                allow_unconfirmed_suffix=allow_unconfirmed_suffix,
             )
         if seq_lens.is_cuda and not gpu_tail_buffer.allow_partial:
             # The selector can wait on updates enqueued by the landing thread.
@@ -192,6 +209,8 @@ def select_decoupled_gpu_tail_snapshot(
 class DecoupledVerifyWorker(BaseSpecWorker):
     """Target-only Spec V2 worker fed by a verifier-resident GPU draft tail."""
 
+    _verify_token_columns = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -208,6 +227,11 @@ class DecoupledVerifyWorker(BaseSpecWorker):
         self.topk = int(get_spec().speculative_eagle_topk)
         self.max_draft_tokens = int(get_spec().speculative_num_steps)
         self.max_verify_tokens = int(get_spec().speculative_num_draft_tokens)
+        self._verify_token_columns = (
+            torch.arange(self.max_verify_tokens, device=self.device)
+            if envs.SGLANG_OPT_DECOUPLED_VERIFY_TOKEN_MASK.get()
+            else None
+        )
         self.num_draft_tokens = self.max_draft_tokens
         self.num_verify_tokens = self.max_verify_tokens
         self.active_verify_steps = self.max_draft_tokens
@@ -555,6 +579,10 @@ class DecoupledVerifyWorker(BaseSpecWorker):
         batch_size = int(batch.seq_lens.shape[0])
         if batch.decoupled_landing_event is not None:
             self.gpu_tail_buffer.wait_for_landing_event(batch.decoupled_landing_event)
+        allow_unconfirmed_suffix = (
+            envs.SGLANG_OPT_DECOUPLED_REJECTED_SUFFIX.get()
+            and batch.sampling_info.facts.all_greedy
+        )
         (
             selected_draft_tokens,
             selected_lens,
@@ -571,6 +599,7 @@ class DecoupledVerifyWorker(BaseSpecWorker):
             bonus_tokens=draft_input.bonus_tokens,
             num_draft_tokens=self.max_draft_tokens,
             required_tail_len=applied_steps,
+            allow_unconfirmed_suffix=allow_unconfirmed_suffix,
             out=self._gpu_tail_snapshot_buffers[snapshot_slot, :batch_size],
             out_cursor=self._gpu_tail_cursor_buffers[snapshot_slot, :batch_size],
             debug_out=(
@@ -581,7 +610,14 @@ class DecoupledVerifyWorker(BaseSpecWorker):
         )
         with operations_nvtx_range("sglang.decoupled_spec.verify_input_prepare"):
             selected_draft_tokens = selected_draft_tokens[:, :applied_steps]
-            selected_lens = selected_lens.clamp_max(applied_steps)
+            selected_lens = _verify_draft_lengths(
+                selected_lens,
+                row_valid,
+                applied_steps,
+                single_reused_token=(
+                    self._verify_token_columns is not None and allow_unconfirmed_suffix
+                ),
+            )
             selected_index = self._linear_selected_index_by_step[applied_steps][
                 :batch_size
             ]
@@ -607,6 +643,11 @@ class DecoupledVerifyWorker(BaseSpecWorker):
                 device=self.device,
             )
             verify_input.retrieve_next_token.scatter_(1, selected_lens.unsqueeze(1), -1)
+            if self._verify_token_columns is not None:
+                verify_input.spec_verify_token_mask = (
+                    self._verify_token_columns[: applied_steps + 1]
+                    <= selected_lens[:, None]
+                ).flatten()
             verify_input.capture_hidden_mode = CaptureHiddenMode.NULL
 
         # These tensors are consumed by manager-side observability after D2H.

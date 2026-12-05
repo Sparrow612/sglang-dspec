@@ -354,8 +354,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
 
-        # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
-        # which holds for EAGLE/MTP drafts that reuse the target's attention config.
+        # Fused drafts share an entry; private drafts add their per-token storage.
         if (
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
@@ -363,6 +362,42 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
+            elif kvc.standalone_gdn_draft is not None:
+                draft = kvc.standalone_gdn_draft
+                num_full_layers = len(draft.hf_text_config.full_attention_layer_ids)
+                draft_heads = draft.get_num_kv_heads(kvc.draft_attn_tp_size, dcp_size)
+                from sglang.srt.mem_cache.kv_cache_configurator import (
+                    _draft_quant_config,
+                )
+                from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+                kv_arg = (
+                    get_spec().speculative_draft_kv_cache_dtype
+                    or get_model().kv_cache_dtype
+                )
+                label, dtype = configure_kv_cache_dtype(
+                    server_args_kv_cache_dtype=kv_arg,
+                    quant_config=_draft_quant_config(draft)
+                    if kv_arg == "auto" and draft.quantization
+                    else None,
+                    model_dtype=draft.dtype,
+                    is_draft_worker=True,
+                    is_dflash=False,
+                    speculative_draft_attention_backend=get_spec().speculative_draft_attention_backend,
+                    model_config=draft,
+                )
+                self._cell_size += (
+                    self._dense_mha_cell_size(
+                        kvc,
+                        draft,
+                        num_kv_heads=draft_heads,
+                        kv_cache_dtype=dtype,
+                        dtype_name=label,
+                        effective_num_layers=num_full_layers,
+                        num_layers=num_full_layers,
+                    )
+                    * dcp_size
+                )
             elif (
                 eagle_draft_num_layers is not None
                 and int(eagle_draft_num_layers) > 0
@@ -649,58 +684,79 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
             return main_bytes + index_bytes
         else:
-            n = model_config.get_num_kv_heads(tp_size, dcp_size)
-            cell_size = (
-                n
-                * (model_config.head_dim + model_config.v_head_dim)
-                * effective_num_layers
-                * kv_size
+            cell_size = self._dense_mha_cell_size(
+                kvc,
+                model_config,
+                num_kv_heads=model_config.get_num_kv_heads(tp_size, dcp_size),
+                kv_cache_dtype=kv_cache_dtype,
+                dtype_name=self.kv_cache_dtype_str,
+                effective_num_layers=effective_num_layers,
+                num_layers=num_layers,
             )
-
-            if is_float4_e2m1fn_x2(kv_cache_dtype):
-                from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-                    get_kv_cache_quant_method,
-                    resolve_kv_cache_quant,
-                )
-
-                quant_name = resolve_kv_cache_quant(kvc.kv_cache_dtype_str)
-                if quant_name is None:
-                    raise ValueError(
-                        "FP4 storage dtype requires an explicit KV recipe name."
-                    )
-                quant_method = get_kv_cache_quant_method(
-                    quant_name,
-                    num_layers=effective_num_layers,
-                    device=kvc.device,
-                    page_size=kvc.page_size,
-                )
-                quant_method.configure_attention_backends_from_server_args(
-                    kvc.server_args
-                )
-                cell_size = quant_method.compute_cell_size(
-                    n,
-                    model_config.head_dim,
-                    effective_num_layers,
-                    kv_size,
-                )
-            elif self.kv_cache_dtype_str == "mxfp8":
-                scale_block_size = 32
-                cell_size += (
-                    n * (model_config.head_dim + model_config.v_head_dim) * num_layers
-                ) // scale_block_size
-                if mxfp8_kv_via_bf16(platform=get_platform()) and num_layers:
-                    # One BF16 row per token for FA4 (MHATokenToKVPoolMXFP8).
-                    cell_size += (
-                        n
-                        * (model_config.head_dim + model_config.v_head_dim)
-                        * torch._utils._element_size(torch.bfloat16)
-                    )
 
         cell_size += self._compute_qsa_cell_size(
             hf_config=model_config.hf_config,
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
+        return cell_size
+
+    @staticmethod
+    def _dense_mha_cell_size(
+        kvc,
+        model_config,
+        *,
+        num_kv_heads: int,
+        kv_cache_dtype: torch.dtype,
+        dtype_name: str,
+        effective_num_layers: int,
+        num_layers: int,
+    ) -> int:
+        kv_size = torch._utils._element_size(kv_cache_dtype)
+        cell_size = (
+            num_kv_heads
+            * (model_config.head_dim + model_config.v_head_dim)
+            * effective_num_layers
+            * kv_size
+        )
+
+        if is_float4_e2m1fn_x2(kv_cache_dtype):
+            from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                get_kv_cache_quant_method,
+                resolve_kv_cache_quant,
+            )
+
+            quant_name = resolve_kv_cache_quant(dtype_name)
+            if quant_name is None:
+                raise ValueError(
+                    "FP4 storage dtype requires an explicit KV recipe name."
+                )
+            quant_method = get_kv_cache_quant_method(
+                quant_name,
+                num_layers=effective_num_layers,
+                device=kvc.device,
+                page_size=kvc.page_size,
+            )
+            quant_method.configure_attention_backends_from_server_args(kvc.server_args)
+            cell_size = quant_method.compute_cell_size(
+                num_kv_heads,
+                model_config.head_dim,
+                effective_num_layers,
+                kv_size,
+            )
+        elif dtype_name == "mxfp8":
+            scale_block_size = 32
+            cell_size += (
+                num_kv_heads * (model_config.head_dim + model_config.v_head_dim) * num_layers
+            ) // scale_block_size
+            if mxfp8_kv_via_bf16(platform=get_platform()) and num_layers:
+                # One BF16 row per token for FA4 (MHATokenToKVPoolMXFP8).
+                cell_size += (
+                    num_kv_heads
+                    * (model_config.head_dim + model_config.v_head_dim)
+                    * torch._utils._element_size(torch.bfloat16)
+                )
+
         return cell_size
 
     @staticmethod
